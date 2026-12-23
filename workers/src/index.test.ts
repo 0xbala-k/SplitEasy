@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import handler, { type Env } from './index';
-import { parseMoneyToCents, normalizeReceipt } from './receipt';
+import { parseMoneyToCents, normalizeReceipt, detectCurrency } from './receipt';
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
@@ -784,5 +784,134 @@ describe('normalizeReceipt', () => {
   it('defaults tip_cents to 0 when tip is absent/unparseable', () => {
     const result = normalizeReceipt({ items: [], tip: null });
     expect(result.tip_cents).toBe(0);
+  });
+});
+
+describe('rupee receipts', () => {
+  describe('parseMoneyToCents', () => {
+    it.each([
+      ['1,23,456.00', 12345600],
+      ['123,456.00', 12345600],
+      ['₹1,234.50', 123450],
+      ['Rs. 450', 45000],
+      ['Rs450.75', 45075],
+      ['INR 99.00', 9900],
+      ['450/-', 45000],
+      ['-0.40', -40],
+      ['(-)0.40', -40],
+      ['(0.40)', -40],
+      ['+0.25', 25],
+    ])('parses %s', (input, expected) => {
+      expect(parseMoneyToCents(input)).toBe(expected);
+    });
+  });
+
+  describe('detectCurrency', () => {
+    it.each([
+      ['₹ in the marks', { currency_marks: '₹' }],
+      ['₹ on an amount only', { items: [], total: '₹450.00' }],
+      ['Rs', { currency_marks: 'Rs' }],
+      ['Rs.', { currency_marks: 'Rs.' }],
+      ['Rs. glued to an amount', { total: 'Rs.450.00' }],
+      ['INR', { currency_marks: 'INR' }],
+      ['a GSTIN with no symbol at all', { gstin: '29ABCDE1234F1Z5' }],
+      ['the model alone', { currency: 'INR' }],
+      ['₹ overruling a wrong model answer', { currency: 'USD', currency_marks: '₹' }],
+    ])('detects INR from %s', (_label, raw) => {
+      expect(detectCurrency(raw)).toBe('INR');
+    });
+
+    it('keeps a plain $ receipt USD, even if the model says INR', () => {
+      expect(detectCurrency({ currency: 'USD', currency_marks: '$', total: '$12.00' })).toBe('USD');
+      expect(detectCurrency({ currency: 'INR', currency_marks: '$' })).toBe('USD');
+    });
+
+    it('defaults to USD when nothing is known', () => {
+      expect(detectCurrency({})).toBe('USD');
+      expect(detectCurrency(null)).toBe('USD');
+    });
+
+    it('does not mistake other text or a malformed GSTIN for rupees', () => {
+      expect(detectCurrency({ currency_marks: '24 hrs' })).toBe('USD');
+      expect(detectCurrency({ gstin: '12345' })).toBe('USD');
+    });
+
+    it('leaves another country\'s rupee alone', () => {
+      expect(detectCurrency({ currency: 'LKR', currency_marks: 'Rs' })).toBe('LKR');
+    });
+  });
+
+  // ₹1,000 of food, 10% service charge, GST on both at 2.5% + 2.5%.
+  const bill = {
+    currency: 'INR',
+    items: [{ name: 'Thali', price: '1,000.00' }],
+    service_charge: '100.00',
+    cgst: '27.50',
+    sgst: '27.50',
+    total: '1,155.00',
+  };
+
+  it('counts CGST + SGST as tax and a service charge as tip', () => {
+    expect(normalizeReceipt(bill)).toMatchObject({
+      currency: 'INR', tax_cents: 5500, tip_cents: 10000, round_off_cents: 0, total_cents: 115500,
+    });
+  });
+
+  it('counts IGST as tax', () => {
+    const r = normalizeReceipt({ ...bill, cgst: null, sgst: null, igst: '55.00' });
+    expect(r.tax_cents).toBe(5500);
+  });
+
+  it('does not double-count when "tax" repeats the GST total', () => {
+    expect(normalizeReceipt({ ...bill, tax: '55.00' }).tax_cents).toBe(5500);
+  });
+
+  it('adds a separate VAT line when the total shows it was charged on top', () => {
+    expect(normalizeReceipt({ ...bill, tax: '20.00', total: '1,175.00' }).tax_cents).toBe(7500);
+  });
+
+  it('adds no tax when the prices already include GST', () => {
+    const r = normalizeReceipt({
+      currency: 'INR', items: [{ name: 'Soap', price: '118.00' }], cgst: '9.00', sgst: '9.00', total: '118.00',
+    });
+    expect(r.tax_cents).toBe(0);
+  });
+
+  it('keeps the round-off, and recovers its sign from the total', () => {
+    const items = [{ name: 'Dosa', price: '100.40' }];
+    const signed = normalizeReceipt({ items, cgst: '2.51', sgst: '2.51', round_off: '-0.42', total: '105.00' });
+    const unsigned = normalizeReceipt({ items, cgst: '2.51', sgst: '2.51', round_off: '0.42', total: '105.00' });
+    expect(signed.round_off_cents).toBe(-42);
+    expect(unsigned.round_off_cents).toBe(-42);
+  });
+
+  it('returns a real calendar date or null', () => {
+    expect(normalizeReceipt({ date: '2026-12-18' }).date).toBe('2026-12-18');
+    expect(normalizeReceipt({ date: '2026-02-31' }).date).toBeNull();
+    expect(normalizeReceipt({ date: '18/12/2026' }).date).toBeNull();
+  });
+
+  it('reads a whole restaurant bill (mobile/__fixtures__/rupeeReceipt.ts)', () => {
+    expect(normalizeReceipt({
+      merchant: 'Udupi Garden', currency: 'INR', currency_marks: 'Rs.', gstin: '29ABCDE1234F1Z5', date: '2026-12-18',
+      items: [
+        { name: 'Paneer Tikka', quantity: 1, price: '320.00' },
+        { name: 'Butter Naan', quantity: 4, price: '240.00' },
+        { name: 'Dal Makhani', quantity: 1, price: '340.00' },
+        { name: 'Veg Biryani', quantity: 1, price: '380.00' },
+        { name: 'Fresh Lime Soda', quantity: 2, price: '160.00' },
+      ],
+      subtotal: '1,440.00', service_charge: '144.00', cgst: '39.60', sgst: '39.60', round_off: '-0.20', total: 'Rs. 1,663.00',
+    })).toEqual({
+      merchant: 'Udupi Garden', currency: 'INR', date: '2026-12-18',
+      items: [
+        { name: 'Paneer Tikka', quantity: 1, price_cents: 32000 },
+        { name: 'Butter Naan', quantity: 4, price_cents: 24000 },
+        { name: 'Dal Makhani', quantity: 1, price_cents: 34000 },
+        { name: 'Veg Biryani', quantity: 1, price_cents: 38000 },
+        { name: 'Fresh Lime Soda', quantity: 2, price_cents: 16000 },
+      ],
+      subtotal_cents: 144000, tax_cents: 7920, tip_cents: 14400, round_off_cents: -20, total_cents: 166300,
+    });
   });
 });
