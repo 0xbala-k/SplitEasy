@@ -11,6 +11,7 @@ import {
 import { HistoryItem } from '@/lib/types';
 import { formatDayLabel } from '@/lib/date';
 import { useTransactionStore } from '@/stores/transactionStore';
+import { formatMoney, splitLine } from '@/lib/money';
 import { FriendPickerSheet } from '@/components/FriendPickerSheet';
 import { HistoryActionSheet } from '@/components/HistoryActionSheet';
 import { BucketChip } from '@/components/BucketChip';
@@ -210,7 +211,7 @@ function HistoryRow({
           <View style={styles.splitBadge}>
             <Ionicons name="people-outline" size={11} color={Colors.success} style={{ marginRight: 3 }} />
             <Text style={styles.splitText} numberOfLines={1}>
-              {item.split!.friend_names.join(', ')} · ${item.split!.amount_each.toFixed(2)} each
+              {splitLine(item)}
             </Text>
           </View>
         ) : (
@@ -219,12 +220,23 @@ function HistoryRow({
           </View>
         )}
       </View>
-      <Text style={styles.amount}>${item.amount.toFixed(2)}</Text>
+      {item.receipt ? (
+        <View style={styles.amountColumn}>
+          <Text style={styles.amount}>
+            {formatMoney(Math.round(item.receipt.total * 100), item.receipt.currency)}
+          </Text>
+          <Text style={styles.chargedAmount}>${item.amount.toFixed(2)}</Text>
+        </View>
+      ) : (
+        <Text style={styles.amount}>${item.amount.toFixed(2)}</Text>
+      )}
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
+  amountColumn: { alignItems: 'flex-end' },
+  chargedAmount: { fontSize: 12, color: Colors.textSecondary, marginTop: 2 },
   root: { flex: 1, backgroundColor: Colors.bg },
 
   header: {

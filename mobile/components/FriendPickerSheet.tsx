@@ -29,14 +29,19 @@ import { OWNER_FALLBACK_ID, ReceiptItem, computeReceiptShares, toFriendShares } 
 import { computeShareSplit, toShareFriendAmounts } from '@/lib/shares';
 import { scanReceipt } from '@/lib/receiptScan';
 import { generateId } from '@/lib/id';
+import { impliedRate, isForeignReceipt, toChargedCents } from '@/lib/fx';
+import { currencySymbol, formatMoney, parseAmount } from '@/lib/money';
 import { ReceiptCapture } from '@/components/ReceiptCapture';
 import { ReceiptItemRow, ReceiptParticipant } from '@/components/ReceiptItemRow';
 import { ReceiptSummary } from '@/components/ReceiptSummary';
+import { FxSummary } from '@/components/FxSummary';
+import { useReceiptMatch } from '@/hooks/useReceiptMatch';
 import { useSheetFooterInset } from '@/hooks/useSheetFooterInset';
 
 type SplitMode = 'equal' | 'custom' | 'shares' | 'receipt';
 type ReceiptStage = 'capture' | 'assign';
 const STEP = 0.5;
+const RUPEE_STEP = 10;
 
 function summarizeMerchants(members: Transaction[]): string {
   const names = members.map((m) => m.merchant_name);
@@ -53,7 +58,9 @@ interface Props {
   // re-runs on every open — even when re-editing the same transaction after
   // dismissing without saving (otherwise stale uncommitted edits would linger).
   openToken?: number;
-  onSuccess: (amountEach: number) => void;
+  // `owedByOthers` is preformatted, and given only when the split is not in the
+  // charge's currency — `amountEach` is always in the charge's.
+  onSuccess: (amountEach: number, owedByOthers?: string) => void;
   groupId?: string;
   groupMemberIds?: string[];
 }
@@ -96,6 +103,14 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     const [items, setItems] = useState<ReceiptItem[]>([]);
     const [taxCents, setTaxCents] = useState(0);
     const [tipCents, setTipCents] = useState(0);
+    const [roundOffCents, setRoundOffCents] = useState(0);
+    const [printedTotalCents, setPrintedTotalCents] = useState<number | null>(null);
+    const [receiptDate, setReceiptDate] = useState<string | null>(null);
+    // null until a scan or the user says; see `receiptCurrency` below.
+    const [chosenCurrency, setChosenCurrency] = useState<string | null>(null);
+    // The exact receipt/charge pairing the user vouched for. Storing the
+    // pairing rather than a flag means editing the receipt asks again.
+    const [confirmedPair, setConfirmedPair] = useState<string | null>(null);
     const [useReceiptTotal, setUseReceiptTotal] = useState(false);
     const autoToggledRef = useRef(false);
     // Latches so the Groups tab's lazy load (see showGroupsTab below) fires at
@@ -126,6 +141,13 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     // — including the auto-toggle effect — only ever observes already-reset
     // state for a new `openToken`. This is the state-adjustment-during-render
     // pattern the React docs use for a getDerivedStateFromProps replacement.
+    function resetReceiptDetails() {
+      setRoundOffCents(0);
+      setPrintedTotalCents(null);
+      setReceiptDate(null);
+      setChosenCurrency(null);
+      setConfirmedPair(null);
+    }
     const [resetOpenToken, setResetOpenToken] = useState(openToken);
     if (openToken !== resetOpenToken) {
       setResetOpenToken(openToken);
@@ -134,6 +156,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
       setItems([]);
       setTaxCents(0);
       setTipCents(0);
+      resetReceiptDetails();
       setUseReceiptTotal(false);
       autoToggledRef.current = false;
       setShareCounts({});
@@ -264,25 +287,61 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
       [ownerId, selectedFriends]
     );
     const receipt = useMemo(
-      () => computeReceiptShares({ ownerId, friendIds: friendIdsOrdered, items, taxCents, tipCents }),
-      [ownerId, friendIdsOrdered, items, taxCents, tipCents]
+      () => computeReceiptShares({ ownerId, friendIds: friendIdsOrdered, items, taxCents, tipCents, roundOffCents }),
+      [ownerId, friendIdsOrdered, items, taxCents, tipCents, roundOffCents]
     );
+    const chargedCents = Math.round(totalAmount * 100);
+
+    // --- Receipt in another currency than the charge ---
+    // `foreign` is what the split is denominated in when that happens: the
+    // receipt just entered or, while editing, the one the split was made from.
+    // It applies in every mode, so "Equal" on a rupee receipt splits rupees.
+    const saved = mode === 'edit' && editDecision?.receipt_currency ? editDecision : null;
+    const receiptCurrency = chosenCurrency ?? saved?.receipt_currency ?? 'USD';
+    const isForeign = !isCombine && isForeignReceipt(receiptCurrency, currency);
+    const usesSavedReceipt = !!saved && items.length === 0;
+    const enteredTotalCents = receipt.enteredItemsTotalCents + taxCents + tipCents + roundOffCents;
+    const foreignTotalCents = usesSavedReceipt
+      ? Math.round((saved.receipt_total ?? 0) * 100)
+      : isForeign && items.length > 0
+      ? enteredTotalCents
+      : 0;
+    const foreign = foreignTotalCents > 0
+      ? { currency: usesSavedReceipt ? saved.receipt_currency! : receiptCurrency, totalCents: foreignTotalCents }
+      : null;
+    const splitCurrency =
+      splitMode === 'receipt'
+        ? isForeign ? receiptCurrency : currency
+        : foreign?.currency ?? currency;
+    const amountStep = splitCurrency === 'INR' ? RUPEE_STEP : STEP;
+
+    const { match, reference } = useReceiptMatch({
+      enabled: !!foreign,
+      charge: members[0],
+      receiptCurrency: foreign?.currency ?? receiptCurrency,
+      receiptTotalCents: foreignTotalCents,
+      receiptDate,
+      saved: usesSavedReceipt ? saved : null,
+    });
+    const pair = `${members[0]?.id}:${chargedCents}:${foreignTotalCents}`;
+    const matchBlocked =
+      match.status === 'checking' || (match.status === 'confirm' && confirmedPair !== pair);
     const shareCents = useMemo(
       () => computeShareSplit({
-        totalCents: Math.round(totalAmount * 100),
+        totalCents: foreign?.totalCents ?? chargedCents,
         ownerId,
         friendIds: friendIdsOrdered,
         counts: shareCounts,
       }),
-      [totalAmount, ownerId, friendIdsOrdered, shareCounts]
+      [foreign?.totalCents, chargedCents, ownerId, friendIdsOrdered, shareCounts]
     );
-    // The bank-charged amount, independent of `effectiveTotal` below (which
-    // itself depends on `useReceiptTotal`) — this is what ReceiptSummary
-    // reconciles the receipt total against.
-    const chargedCents = Math.round(totalAmount * 100);
+    // `chargedCents` is the bank-charged amount, independent of
+    // `effectiveTotal` below (which itself depends on `useReceiptTotal`) —
+    // this is what ReceiptSummary reconciles the receipt total against.
     const receiptDeltaCents = chargedCents - receipt.receiptTotalCents;
-    const effectiveTotal =
-      splitMode === 'receipt' && useReceiptTotal ? receipt.receiptTotalCents / 100 : totalAmount;
+    const effectiveTotal = foreign
+      ? foreign.totalCents / 100
+      : splitMode === 'receipt' && useReceiptTotal ? receipt.receiptTotalCents / 100 : totalAmount;
 
     // Drop assignee ids that no longer correspond to a selected friend (or the
     // owner) whenever the friend selection changes, so a deselected friend's
@@ -312,11 +371,11 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     // trustworthy receipt total in the first place, since an empty receipt
     // can only show a negative delta if tax/tip alone exceed the charge.
     useEffect(() => {
-      if (items.length > 0 && receiptDeltaCents < -1 && !autoToggledRef.current) {
+      if (!isForeign && items.length > 0 && receiptDeltaCents < -1 && !autoToggledRef.current) {
         autoToggledRef.current = true;
         setUseReceiptTotal(true);
       }
-    }, [items.length, receiptDeltaCents]);
+    }, [isForeign, items.length, receiptDeltaCents]);
 
     // Derived CTA state is computed here (before the bail-out below) because
     // the footer's useCallback is a hook and needs it, and every hook must
@@ -325,20 +384,30 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     const n = selected.size + 1;
     const equalShareCents = selected.size > 0 ? Math.floor(totalCents / n) : 0;
 
-    const friendTotalCents =
+    const friendCents = (id: string): number =>
       splitMode === 'shares'
-        ? friendIdsOrdered.reduce((s, id) => s + (shareCents[id] ?? 0), 0)
+        ? shareCents[id] ?? 0
         : splitMode === 'receipt'
-        ? friendIdsOrdered.reduce((s, id) => s + (receipt.totalPerParticipantCents[id] ?? 0), 0)
+        ? receipt.totalPerParticipantCents[id] ?? 0
         : splitMode === 'custom'
-        ? selectedFriends.reduce(
-            (sum, f) => sum + Math.round((customAmounts[f.id] ?? 0) * 100),
-            0
-          )
-        : equalShareCents * selected.size;
+        ? Math.round((customAmounts[id] ?? 0) * 100)
+        : equalShareCents;
+    const friendTotalCents =
+      splitMode === 'equal'
+        ? equalShareCents * selected.size
+        : friendIdsOrdered.reduce((s, id) => s + friendCents(id), 0);
 
     const ownerShareCents = totalCents - friendTotalCents;
     const isOverBudget = ownerShareCents < -1;
+
+    // What a share comes to on the card. The owner takes what the friends'
+    // rounded equivalents leave, so together they equal the charge exactly.
+    const friendChargedCents = (id: string) =>
+      foreign ? toChargedCents(friendCents(id), foreign.totalCents, chargedCents) : 0;
+    const ownerChargedCents =
+      chargedCents - friendIdsOrdered.reduce((s, id) => s + friendChargedCents(id), 0);
+    // " · $7.10" beside a rupee amount; nothing on ordinary splits.
+    const chargedNote = (cents: number) => (foreign ? ` · ${formatMoney(cents, currency)}` : '');
     const receiptBlocked =
       splitMode === 'receipt' &&
       (receiptStage === 'capture' || scanning || items.length === 0 || receipt.unassignedItemIds.length > 0);
@@ -349,7 +418,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
       [ownerId, ...friendIdsOrdered].every((id) => (shareCounts[id] ?? 1) <= 0);
     const ctaDisabled =
       selected.size === 0 || submitting || isOverBudget || title.trim() === '' ||
-      receiptBlocked || sharesBlocked;
+      receiptBlocked || sharesBlocked || matchBlocked;
 
     // The footer is rendered by the sheet as a component type, so whenever
     // `renderFooter`'s identity changes the whole footer subtree remounts.
@@ -500,6 +569,10 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
           setItems(seeded);
           setTaxCents(outcome.receipt.tax_cents);
           setTipCents(outcome.receipt.tip_cents);
+          setRoundOffCents(outcome.receipt.round_off_cents ?? 0);
+          setPrintedTotalCents(outcome.receipt.total_cents);
+          setReceiptDate(outcome.receipt.date ?? null);
+          setChosenCurrency(outcome.receipt.currency ?? 'USD');
           setReceiptStage('assign');
         } else if (outcome.status === 'failed') {
           toast.show(
@@ -522,6 +595,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
       setItems([]);
       setTaxCents(0);
       setTipCents(0);
+      resetReceiptDetails();
       setUseReceiptTotal(false);
       autoToggledRef.current = false;
       setReceiptStage('capture');
@@ -553,6 +627,21 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
           : splitMode === 'custom'
           ? { friendShares: customAmounts }
           : {};
+      const expenseCurrency = foreign?.currency ?? currency;
+      // Null rather than absent, so re-saving a split in the charge's own
+      // currency clears what an earlier rupee version of it left behind.
+      const receiptRecord = {
+        receipt_currency: foreign?.currency ?? null,
+        receipt_total: foreign ? foreign.totalCents / 100 : null,
+        receipt_share: foreign ? ownerShareCents / 100 : null,
+        charged_amount: foreign ? totalAmount : null,
+        fx_rate: foreign ? impliedRate(chargedCents, foreign.totalCents) : null,
+        reference_fx_rate: foreign ? reference?.rate ?? null : null,
+        reference_fx_date: foreign ? reference?.date ?? null : null,
+      };
+      const owedByOthers = foreign ? formatMoney(friendTotalCents, foreign.currency) : undefined;
+      const succeed = (amountEach: number) =>
+        owedByOthers ? onSuccess(amountEach, owedByOthers) : onSuccess(amountEach);
       try {
         // A group picked here wins over the vacation's linked group.
         const effectiveGroupId = pickedGroup?.id ?? groupId;
@@ -564,15 +653,16 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
           // this assertion can be unsound for a split that hasn't pushed yet.
           // A real guard (block editing, or reroute into the queue) belongs
           // to whichever task closes that gap, not this one.
-          const { amount_each } = await updateExpense(editDecision.splitwise_expense_id!, {
+          const updated = await updateExpense(editDecision.splitwise_expense_id!, {
             amount: effectiveTotal,
             description: desc,
-            currency,
+            currency: expenseCurrency,
             currentUserId: user_id!,
             friendIds,
             groupId: effectiveGroupId,
             ...shares,
           });
+          const amount_each = foreign ? ownerChargedCents / 100 : updated.amount_each;
           for (const t of members) {
             await upsertSplitDecision({
               // Reuse the loaded decision's id for its own row; other members
@@ -585,9 +675,10 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
               amount_each,
               created_at: editDecision.created_at,
               description: desc,
+              ...(foreign || saved ? receiptRecord : {}),
             });
           }
-          onSuccess(amount_each);
+          succeed(amount_each);
           return;
         }
 
@@ -607,7 +698,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
         const ts = Date.now();
         const createdAt = new Date().toISOString();
         const params = {
-          amount: effectiveTotal, description: desc, currency,
+          amount: effectiveTotal, description: desc, currency: expenseCurrency,
           currentUserId: user_id!, friendIds, groupId: effectiveGroupId, ...shares,
         };
 
@@ -616,7 +707,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
         // expense will show once the queued push succeeds. buildExpenseBody
         // is the same owner-owed-share math createExpense/updateExpense use.
         const { ownerOwedCents } = buildExpenseBody(params);
-        const ownerOwedShare = ownerOwedCents / 100;
+        const ownerOwedShare = (foreign ? ownerChargedCents : ownerOwedCents) / 100;
         const decisions: SplitDecision[] = members.map((t) => ({
           id: `${t.id}-${ts}`,
           transaction_id: t.id,
@@ -626,6 +717,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
           amount_each: ownerOwedShare,
           created_at: createdAt,
           description: desc,
+          ...(foreign ? receiptRecord : {}),
         }));
 
         await commitCombinedSplit(decisions);
@@ -645,7 +737,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
         // Fire and forget: the split is already safe locally, so a slow or
         // failing push must not block dismissing the sheet.
         void flushQueue();
-        onSuccess(ownerOwedShare);
+        succeed(ownerOwedShare);
       } catch (err) {
         if (err instanceof SplitwiseAuthError) {
           useAuthStore.getState().reportAuthFailure();
@@ -684,9 +776,24 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
               accessibilityLabel="Split title"
               returnKeyType="done"
             />
-            <Text style={styles.txTotal}>${totalAmount.toFixed(2)}</Text>
+            <Text style={styles.txTotal}>
+              {foreign ? formatMoney(foreign.totalCents, foreign.currency) : formatMoney(chargedCents, currency)}
+            </Text>
+            {foreign && (
+              <Text style={styles.txCharged}>{formatMoney(chargedCents, currency)} charged to your card</Text>
+            )}
           </View>
         </View>
+
+        {foreign && (
+          <FxSummary
+            impliedRate={impliedRate(chargedCents, foreign.totalCents)}
+            reference={reference}
+            match={match}
+            confirmed={confirmedPair === pair}
+            onChangeConfirmed={(yes) => setConfirmedPair(yes ? pair : null)}
+          />
+        )}
 
         {/* Equal / Custom / Receipt segmented control */}
         {selected.size > 0 && (
@@ -785,7 +892,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                   style={{ marginRight: 6 }}
                 />
                 <Text style={styles.splitPreviewText}>
-                  ${(ownerShareCents / 100).toFixed(2)} each · {n} people
+                  {formatMoney(ownerShareCents, splitCurrency)} each{chargedNote(ownerChargedCents)} · {n} people
                 </Text>
               </View>
             )}
@@ -832,7 +939,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                 )}
               </View>
               <Text style={[styles.ownerAmount, isOverBudget && styles.ownerAmountError]}>
-                {isOverBudget ? '—' : `$${(ownerShareCents / 100).toFixed(2)}`}
+                {isOverBudget ? '—' : `${formatMoney(ownerShareCents, splitCurrency)}${chargedNote(ownerChargedCents)}`}
               </Text>
             </View>
 
@@ -844,7 +951,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
               <View style={styles.ownerCardInfo}>
                 <Text style={styles.ownerLabel}>Your share</Text>
                 <Text style={styles.ownerHint}>
-                  ${((shareCents[ownerId] ?? 0) / 100).toFixed(2)}
+                  {formatMoney(shareCents[ownerId] ?? 0, splitCurrency)}{chargedNote(ownerChargedCents)}
                 </Text>
               </View>
               <View style={styles.stepper}>
@@ -892,6 +999,11 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                   onChangeUseReceiptTotal={setUseReceiptTotal}
                   onRetakePhoto={handleRetakePhoto}
                   hasUnassignedItems={receipt.unassignedItemIds.length > 0}
+                  currency={splitCurrency}
+                  roundOffCents={roundOffCents}
+                  printedTotalCents={printedTotalCents}
+                  isForeign={isForeign}
+                  onChangeCurrency={currency === 'USD' ? setChosenCurrency : undefined}
                 />
                 <Pressable
                   style={({ pressed }) => [styles.addItemBtn, pressed && styles.addItemBtnPressed]}
@@ -956,8 +1068,20 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                 {p.label}
               </Text>
               <Text style={styles.receiptFooterAmount}>
-                ${((receipt.totalPerParticipantCents[p.id] ?? 0) / 100).toFixed(2)}
+                {formatMoney(receipt.totalPerParticipantCents[p.id] ?? 0, splitCurrency)}
               </Text>
+              {foreign && (
+                <Text style={styles.receiptFooterCharged}>
+                  {formatMoney(
+                    // Until every item is assigned the owner has no remainder
+                    // to absorb yet, only a share like anyone else's.
+                    p.id === ownerId && receipt.unassignedItemIds.length === 0
+                      ? ownerChargedCents
+                      : toChargedCents(receipt.totalPerParticipantCents[p.id] ?? 0, foreign.totalCents, chargedCents),
+                    currency
+                  )}
+                </Text>
+              )}
             </View>
           ))}
         </View>
@@ -1000,8 +1124,10 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                 <CustomRow
                   friend={friend}
                   amount={customAmounts[friend.id] ?? 0}
-                  onDecrease={() => adjustAmount(friend.id, -STEP)}
-                  onIncrease={() => adjustAmount(friend.id, STEP)}
+                  currency={splitCurrency}
+                  note={foreign ? formatMoney(friendChargedCents(friend.id), currency) : undefined}
+                  onDecrease={() => adjustAmount(friend.id, -amountStep)}
+                  onIncrease={() => adjustAmount(friend.id, amountStep)}
                   onCommit={(v) => commitAmount(friend.id, v)}
                 />
               );
@@ -1012,7 +1138,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                 <ShareRow
                   friend={friend}
                   count={shareCounts[friend.id] ?? 1}
-                  amountCents={shareCents[friend.id] ?? 0}
+                  amountLabel={`${formatMoney(shareCents[friend.id] ?? 0, splitCurrency)}${chargedNote(friendChargedCents(friend.id))}`}
                   onDecrease={() => adjustShareCount(friend.id, -1)}
                   onIncrease={() => adjustShareCount(friend.id, 1)}
                   onCommit={(v) => commitShareCount(friend.id, v)}
@@ -1024,6 +1150,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
               <ReceiptItemRow
                 item={receiptItem}
                 participants={receiptParticipants}
+                currency={splitCurrency}
                 onChangeName={updateReceiptItemName}
                 onChangePriceCents={updateReceiptItemPriceCents}
                 onDelete={deleteReceiptItem}
@@ -1116,12 +1243,17 @@ const GroupRow = memo(function GroupRow({
 function CustomRow({
   friend,
   amount,
+  currency,
+  note,
   onDecrease,
   onIncrease,
   onCommit,
 }: {
   friend: SplitwiseFriend;
   amount: number;
+  currency: string;
+  /** Secondary line under the name, e.g. the amount in the charge's currency. */
+  note?: string;
   onDecrease: () => void;
   onIncrease: () => void;
   onCommit: (value: number) => void;
@@ -1135,7 +1267,7 @@ function CustomRow({
 
   function handleBlur() {
     setFocused(false);
-    const parsed = parseFloat(text);
+    const parsed = parseAmount(text);
     if (!isNaN(parsed) && parsed >= 0) {
       const rounded = Math.round(parsed * 100) / 100;
       onCommit(rounded);
@@ -1165,7 +1297,7 @@ function CustomRow({
           <Ionicons name="remove" size={18} color={Colors.textPrimary} />
         </Pressable>
         <View style={styles.stepAmountWrap}>
-          <Text style={styles.stepDollar}>$</Text>
+          <Text style={styles.stepDollar}>{currencySymbol(currency)}</Text>
           <BottomSheetTextInput
             style={styles.stepInput}
             value={text}
@@ -1190,11 +1322,11 @@ function CustomRow({
 }
 
 function ShareRow({
-  friend, count, amountCents, onDecrease, onIncrease, onCommit,
+  friend, count, amountLabel, onDecrease, onIncrease, onCommit,
 }: {
   friend: SplitwiseFriend;
   count: number;
-  amountCents: number;
+  amountLabel: string;
   onDecrease: () => void;
   onIncrease: () => void;
   onCommit: (value: number) => void;
@@ -1231,7 +1363,7 @@ function ShareRow({
       <View style={styles.shareInfo}>
         <Text style={styles.customName} numberOfLines={1}>{friend.display_name}</Text>
         <Text style={styles.shareAmount}>
-          {count} {count === 1 ? 'share' : 'shares'} · ${(amountCents / 100).toFixed(2)}
+          {count} {count === 1 ? 'share' : 'shares'} · {amountLabel}
         </Text>
       </View>
       <View style={styles.stepper}>
@@ -1299,6 +1431,7 @@ const styles = StyleSheet.create({
     color: Colors.textPrimary,
     letterSpacing: -0.5,
   },
+  txCharged: { fontSize: 13, color: Colors.textSecondary, marginTop: 2 },
 
   segmented: {
     flexDirection: 'row',
@@ -1541,6 +1674,14 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   receiptFooterName: { flex: 1, fontSize: 13, color: Colors.textSecondary, marginRight: Spacing.sm },
+  receiptFooterCharged: {
+    fontSize: 12,
+    color: Colors.textSecondary,
+    fontVariant: ['tabular-nums'],
+    minWidth: 64,
+    textAlign: 'right',
+    marginLeft: Spacing.sm,
+  },
   receiptFooterAmount: {
     fontSize: 13,
     fontWeight: '700',

@@ -10,6 +10,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { BottomSheetTextInput } from '@gorhom/bottom-sheet';
 import { Ionicons } from '@expo/vector-icons';
 import { ReceiptItem } from '@/lib/receipt';
+import { currencySymbol, formatMoney, parseAmount } from '@/lib/money';
 import { Colors, Radius, Spacing } from '@/lib/theme';
 
 // A participant available for assignment, in display order: the owner first
@@ -22,6 +23,7 @@ export interface ReceiptParticipant {
 interface Props {
   item: ReceiptItem;
   participants: ReceiptParticipant[];
+  currency: string;
   onChangeName: (itemId: string, name: string) => void;
   onChangePriceCents: (itemId: string, priceCents: number) => void;
   onDelete: (itemId: string) => void;
@@ -31,6 +33,7 @@ interface Props {
 function ReceiptItemRowImpl({
   item,
   participants,
+  currency,
   onChangeName,
   onChangePriceCents,
   onDelete,
@@ -64,7 +67,7 @@ function ReceiptItemRowImpl({
 
   function handlePriceBlur() {
     setPriceFocused(false);
-    const parsed = parseFloat(priceText);
+    const parsed = parseAmount(priceText);
     if (!isNaN(parsed) && parsed >= 0) {
       const rounded = Math.round(parsed * 100) / 100;
       onChangePriceCents(item.id, Math.round(rounded * 100));
@@ -89,7 +92,7 @@ function ReceiptItemRowImpl({
     onChangeAssignees(item.id, next);
   }
 
-  const shareEach = item.assignees.length > 0 ? item.priceCents / item.assignees.length / 100 : 0;
+  const shareEach = item.assignees.length > 0 ? item.priceCents / item.assignees.length : 0;
 
   return (
     <View style={[styles.container, unassigned && styles.containerUnassigned]}>
@@ -105,7 +108,7 @@ function ReceiptItemRowImpl({
           accessibilityLabel="Item name"
         />
         <View style={styles.priceWrap}>
-          <Text style={styles.priceDollar}>$</Text>
+          <Text style={styles.priceDollar}>{currencySymbol(currency)}</Text>
           <BottomSheetTextInput
             style={styles.priceInput}
             value={priceText}
@@ -157,7 +160,7 @@ function ReceiptItemRowImpl({
         <Text style={[styles.hint, unassigned && styles.hintError]}>
           {unassigned
             ? 'Assign someone'
-            : `${item.assignees.length} sharing · $${shareEach.toFixed(2)} ea`}
+            : `${item.assignees.length} sharing · ${formatMoney(shareEach, currency)} ea`}
         </Text>
       </View>
     </View>
@@ -168,7 +171,7 @@ function ReceiptItemRowImpl({
 // row only re-renders when its own item or the participant list changes —
 // not when sibling rows' callbacks are re-created on every parent render.
 function areEqual(prev: Props, next: Props): boolean {
-  if (prev.item !== next.item) return false;
+  if (prev.item !== next.item || prev.currency !== next.currency) return false;
   if (prev.participants.length !== next.participants.length) return false;
   for (let i = 0; i < prev.participants.length; i++) {
     if (prev.participants[i].id !== next.participants[i].id) return false;
@@ -194,8 +197,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: Spacing.sm,
   },
+  // On web an <input> has an intrinsic width that flex will not shrink below:
+  // minWidth 0 here and a fixed price width keep the delete button on screen.
   nameInput: {
     flex: 1,
+    minWidth: 0,
     fontSize: 15,
     fontWeight: '500',
     color: Colors.textPrimary,
@@ -219,7 +225,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: Colors.textPrimary,
     fontVariant: ['tabular-nums'],
-    minWidth: 48,
+    width: 76,
     textAlign: 'right',
     paddingVertical: 4,
     paddingHorizontal: 2,

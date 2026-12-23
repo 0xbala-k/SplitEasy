@@ -401,7 +401,9 @@ export default function NewTransactionsScreen() {
     try {
       await acceptReview(item);
       toast.show(
-        item.reason === 'reversed' ? 'Reversed charge removed' : 'Splitwise updated',
+        item.reason === 'reversed'
+          ? 'Reversed charge removed'
+          : item.receipt ? 'Charge updated' : 'Splitwise updated',
         'success'
       );
     } catch (err) {
@@ -476,7 +478,7 @@ export default function NewTransactionsScreen() {
     void openReviewEdit(item);
   }
 
-  function handleSplitSuccess(amountEach: number) {
+  function handleSplitSuccess(amountEach: number, owedByOthers?: string) {
     sheetRef.current?.dismiss();
     if (reviewResolveIds) {
       const ids = reviewResolveIds;
@@ -488,7 +490,7 @@ export default function NewTransactionsScreen() {
       return;
     }
     cancelSelect();
-    toast.show(`Added! Others owe you $${amountEach.toFixed(2)}`, 'success');
+    toast.show(`Added! Others owe you ${owedByOthers ?? `$${amountEach.toFixed(2)}`}`, 'success');
   }
 
   function handleReauth() {

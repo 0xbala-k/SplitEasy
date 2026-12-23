@@ -11,6 +11,7 @@ import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { BottomSheetTextInput } from '@gorhom/bottom-sheet';
 import { Ionicons } from '@expo/vector-icons';
+import { currencySymbol, formatMoney, parseAmount } from '@/lib/money';
 import { Colors, Radius, Spacing } from '@/lib/theme';
 
 interface Props {
@@ -29,14 +30,27 @@ interface Props {
   // unassigned, `itemsTotalCents`/`receiptTotalCents` (assigned-only) don't
   // yet reflect the full receipt, so any delta shown would be bogus.
   hasUnassignedItems: boolean;
+  currency: string;
+  roundOffCents: number;
+  /** The total printed on the receipt, if it was read. */
+  printedTotalCents: number | null;
+  /**
+   * The receipt is in another currency than the charge, so the two totals
+   * cannot be compared and the receipt's is always the one that is split.
+   */
+  isForeign: boolean;
+  /** Offered only where a rupee receipt is possible. */
+  onChangeCurrency?: (currency: string) => void;
 }
 
 function MoneyField({
   label,
   cents,
+  currency,
   onCommitCents,
 }: {
   label: string;
+  currency: string;
   cents: number;
   onCommitCents: (cents: number) => void;
 }) {
@@ -49,7 +63,7 @@ function MoneyField({
 
   function handleBlur() {
     setFocused(false);
-    const parsed = parseFloat(text);
+    const parsed = parseAmount(text);
     if (!isNaN(parsed) && parsed >= 0) {
       const rounded = Math.round(parsed * 100) / 100;
       onCommitCents(Math.round(rounded * 100));
@@ -64,7 +78,7 @@ function MoneyField({
     <View style={styles.fieldGroup}>
       <Text style={styles.fieldLabel}>{label}</Text>
       <View style={styles.fieldInputWrap}>
-        <Text style={styles.fieldDollar}>$</Text>
+        <Text style={styles.fieldDollar}>{currencySymbol(currency)}</Text>
         <BottomSheetTextInput
           style={styles.fieldInput}
           value={text}
@@ -91,15 +105,20 @@ export function ReceiptSummary({
   onChangeUseReceiptTotal,
   onRetakePhoto,
   hasUnassignedItems,
+  currency,
+  roundOffCents,
+  printedTotalCents,
+  isForeign,
+  onChangeCurrency,
 }: Props) {
-  const receiptTotalCents = itemsTotalCents + taxCents + tipCents;
+  const receiptTotalCents = itemsTotalCents + taxCents + tipCents + roundOffCents;
   const deltaCents = receiptTotalCents - chargedCents; // > 0: receipt exceeds the charge
   // Suppressed while items remain unassigned — the delta isn't meaningful
   // until assignment is complete (see the `hasUnassignedItems` prop doc).
   // 1-cent tolerance matches FriendPickerSheet's `isOverBudget` (`< -1`)
   // convention from Equal/Custom mode, so the card's red styling and the
   // CTA's disabled state agree at the boundary.
-  const showReconciliation = deltaCents !== 0 && !hasUnassignedItems;
+  const showReconciliation = !isForeign && deltaCents !== 0 && !hasUnassignedItems;
   // Only the "receipt exceeds charge, still charging the bank amount" case
   // pushes the owner's share into the red (decision (A) in the plan) — a
   // receipt total below the charge is the existing, unchanged, non-error
@@ -108,18 +127,45 @@ export function ReceiptSummary({
 
   return (
     <View style={styles.container}>
+      {onChangeCurrency && (
+        <View style={styles.currencyRow}>
+          <Text style={styles.fieldLabel}>Receipt in</Text>
+          {['USD', 'INR'].map((c) => (
+            <Pressable
+              key={c}
+              style={[styles.currencyChip, currency === c && styles.currencyChipActive]}
+              onPress={() => onChangeCurrency(c)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityState={{ selected: currency === c }}
+              accessibilityLabel={`Receipt is in ${c}`}
+            >
+              <Text style={[styles.currencyText, currency === c && styles.currencyTextActive]}>
+                {currencySymbol(c)} {c}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      )}
       <View style={styles.itemsRow}>
-        <Text style={styles.itemsLabel}>Items ${(itemsTotalCents / 100).toFixed(2)}</Text>
+        <Text style={styles.itemsLabel}>Items {formatMoney(itemsTotalCents, currency)}</Text>
         <Text style={styles.dot}>·</Text>
-        <MoneyField label="Tax" cents={taxCents} onCommitCents={onChangeTaxCents} />
+        <MoneyField label="Tax" currency={currency} cents={taxCents} onCommitCents={onChangeTaxCents} />
         <Text style={styles.dot}>·</Text>
-        <MoneyField label="Tip" cents={tipCents} onCommitCents={onChangeTipCents} />
+        <MoneyField label={isForeign ? 'Service' : 'Tip'} currency={currency} cents={tipCents} onCommitCents={onChangeTipCents} />
       </View>
 
       <Text style={styles.totalsText}>
-        Receipt total ${(receiptTotalCents / 100).toFixed(2)} · Charged $
-        {(chargedCents / 100).toFixed(2)}
+        {roundOffCents !== 0 ? `Round off ${formatMoney(roundOffCents, currency)} · ` : ''}
+        Receipt total {formatMoney(receiptTotalCents, currency)}
+        {isForeign ? '' : ` · Charged ${formatMoney(chargedCents, currency)}`}
       </Text>
+      {isForeign && printedTotalCents !== null && printedTotalCents !== receiptTotalCents && (
+        <Text style={styles.mismatchText}>
+          The receipt itself says {formatMoney(printedTotalCents, currency)}. Check the items, tax and
+          service charge.
+        </Text>
+      )}
 
       {showReconciliation && (
         <Pressable
@@ -155,6 +201,20 @@ export function ReceiptSummary({
 const styles = StyleSheet.create({
   container: { marginBottom: Spacing.md },
 
+  currencyRow: { flexDirection: 'row', alignItems: 'center', marginBottom: Spacing.sm },
+  currencyChip: {
+    borderRadius: Radius.full,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    paddingVertical: 5,
+    paddingHorizontal: Spacing.md,
+    marginLeft: Spacing.xs,
+  },
+  currencyChipActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
+  currencyText: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary },
+  currencyTextActive: { color: Colors.textInverse },
+  mismatchText: { fontSize: 13, color: Colors.error, marginBottom: Spacing.md },
+
   itemsRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -185,7 +245,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: Colors.textPrimary,
     fontVariant: ['tabular-nums'],
-    minWidth: 44,
+    width: 72,
     paddingVertical: 6,
     paddingHorizontal: 2,
   },

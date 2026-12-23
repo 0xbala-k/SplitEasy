@@ -21,9 +21,13 @@ The mobile app never holds Plaid or Splitwise secrets. All third-party API calls
 | POST | `/plaid/transactions` | Fetch recent transactions for a linked account |
 | POST | `/splitwise/exchange` | Exchange a Splitwise OAuth code for an access token |
 | GET/POST | `/splitwise/api/*` | CORS proxy to the Splitwise API for the web app (user token via `X-Splitwise-Token`) |
-| POST | `/receipt/parse` | Upload a receipt photo (base64), get back merchant/items/subtotal/tax/tip/total parsed by Gemini |
+| POST | `/receipt/parse` | Upload a receipt photo (base64), get back merchant/currency/date/items/subtotal/tax/tip/round-off/total parsed by Gemini |
 
 All routes require `Authorization: Bearer <WORKER_API_KEY>`.
+
+### Rupee receipts on a dollar card
+
+A receipt in INR against a USD charge is split in rupees and pushed to Splitwise as INR; the USD charge stays on the transaction. The app checks that the two belong together using the ECB rate for the receipt date from [Frankfurter](https://frankfurter.dev) (no key; only the date and currency pair are sent). See `mobile/lib/fx.ts`.
 
 ### Rate limiting
 

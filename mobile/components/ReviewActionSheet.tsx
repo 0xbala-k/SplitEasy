@@ -29,7 +29,9 @@ export const ReviewActionSheet = forwardRef<BottomSheetModal, Props>(
     const avatarBg = merchantColor(item.merchant_name ?? '?');
 
     const acceptLabel = isAmountChanged
-      ? `Update Splitwise to $${item.amount.toFixed(2)}`
+      // A rupee expense does not move with the dollar charge, so there is
+      // nothing to update on Splitwise; see acceptReview.
+      ? `${item.receipt ? 'Accept charge of' : 'Update Splitwise to'} $${item.amount.toFixed(2)}`
       : 'Delete expense';
     const rejectLabel = isAmountChanged ? `Keep $${oldAmount.toFixed(2)}` : 'Keep the split';
 
