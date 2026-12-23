@@ -321,7 +321,7 @@ test('initDb migrates a v1 install by adding both pending and description column
     expect.stringContaining('ALTER TABLE split_decisions ADD COLUMN description')
   );
   expect(mockDb.execAsync).toHaveBeenCalledWith(
-    expect.stringContaining('user_version = 9')
+    expect.stringContaining('user_version = 10')
   );
 });
 
@@ -332,7 +332,7 @@ test('initDb migrates an existing v2 install by adding the description column', 
     expect.stringContaining('ALTER TABLE split_decisions ADD COLUMN description')
   );
   expect(mockDb.execAsync).toHaveBeenCalledWith(
-    expect.stringContaining('user_version = 9')
+    expect.stringContaining('user_version = 10')
   );
 });
 
@@ -346,7 +346,7 @@ test('initDb migrates an existing v4 install by adding review columns', async ()
     expect.stringContaining('ALTER TABLE transactions ADD COLUMN amount_changed_from')
   );
   expect(mockDb.execAsync).toHaveBeenCalledWith(
-    expect.stringContaining('user_version = 9')
+    expect.stringContaining('user_version = 10')
   );
 });
 
@@ -1056,7 +1056,7 @@ test('migration v6 adds bucket columns and the merchant_buckets table', async ()
   expect(sql).toContain('ADD COLUMN bucket_source TEXT');
   expect(sql).toContain('ADD COLUMN plaid_category TEXT');
   expect(sql).toContain('CREATE TABLE IF NOT EXISTS merchant_buckets');
-  expect(sql).toContain('PRAGMA user_version = 9');
+  expect(sql).toContain('PRAGMA user_version = 10');
 });
 
 test('migration v6 columns are added on a fresh install too', async () => {
@@ -1087,12 +1087,12 @@ test('migration to version 8 adds edited_fields to both tables', async () => {
     expect.stringContaining('ALTER TABLE splitwise_inbox ADD COLUMN edited_fields TEXT')
   );
   expect(mockDb.execAsync).toHaveBeenCalledWith(
-    expect.stringContaining('PRAGMA user_version = 9')
+    expect.stringContaining('PRAGMA user_version = 10')
   );
 });
 
-test('migration stamps version 9 only once, and not when already current', async () => {
-  mockDb.getFirstAsync.mockResolvedValueOnce({ user_version: 9 });
+test('migration stamps version 10 only once, and not when already current', async () => {
+  mockDb.getFirstAsync.mockResolvedValueOnce({ user_version: 10 });
   await initDb();
   const stamps = mockDb.execAsync.mock.calls.filter(([sql]: [string]) =>
     sql.includes('PRAGMA user_version')
@@ -1100,14 +1100,14 @@ test('migration stamps version 9 only once, and not when already current', async
   expect(stamps).toHaveLength(0);
 });
 
-test('migrates to version 9 with the cache and queue tables', async () => {
+test('migrates to version 10 with the cache and queue tables', async () => {
   mockDb.getFirstAsync.mockResolvedValueOnce({ user_version: 8 });
   await initDb();
   const sql = mockDb.execAsync.mock.calls.map(([s]: [string]) => s).join('\n');
   expect(sql).toContain('CREATE TABLE IF NOT EXISTS splitwise_friends');
   expect(sql).toContain('CREATE TABLE IF NOT EXISTS splitwise_groups');
   expect(sql).toContain('CREATE TABLE IF NOT EXISTS pending_splitwise_ops');
-  expect(sql).toContain('PRAGMA user_version = 9');
+  expect(sql).toContain('PRAGMA user_version = 10');
 });
 
 test('creates the new tables on a fresh install at version 0', async () => {
@@ -1119,8 +1119,8 @@ test('creates the new tables on a fresh install at version 0', async () => {
   expect(sql).toContain('CREATE TABLE IF NOT EXISTS splitwise_friends');
 });
 
-test('initDb runs no migration when already at version 9', async () => {
-  mockDb.getFirstAsync.mockResolvedValueOnce({ user_version: 9 });
+test('initDb runs no migration when already at version 10', async () => {
+  mockDb.getFirstAsync.mockResolvedValueOnce({ user_version: 10 });
   await initDb();
   const sql = mockDb.execAsync.mock.calls.map(([s]: [string]) => s).join('\n');
   expect(sql).not.toContain('CREATE TABLE IF NOT EXISTS splitwise_friends');
@@ -1246,7 +1246,7 @@ describe('splitwise inbox', () => {
     expect(sql).toContain('ALTER TABLE transactions ADD COLUMN source TEXT');
     expect(sql).toContain('ALTER TABLE transactions ADD COLUMN payer_name TEXT');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS splitwise_inbox');
-    expect(sql).toContain('PRAGMA user_version = 9');
+    expect(sql).toContain('PRAGMA user_version = 10');
   });
 
   it('adds the new columns on a brand-new install too', async () => {
@@ -1535,4 +1535,42 @@ test('getSpendingRows selects the vacation name so the Spending tab can label tr
   const sql = mockDb.getAllAsync.mock.calls.at(-1)![0] as string;
   expect(sql).toContain('v.name');
   expect(sql).toContain('AS vacation_name');
+});
+
+describe('rupee receipt columns', () => {
+  const COLUMNS = [
+    'receipt_currency', 'receipt_total', 'receipt_share', 'charged_amount',
+    'fx_rate', 'reference_fx_rate', 'reference_fx_date',
+  ];
+
+  test.each([0, 9])('migrating from version %i adds them to split_decisions', async (from) => {
+    resetDbForTests();
+    mockDb.getFirstAsync.mockResolvedValueOnce({ user_version: from });
+    await initDb();
+    const sql = mockDb.execAsync.mock.calls.map(([s]: [string]) => s).join('\n');
+    for (const column of COLUMNS) {
+      expect(sql).toContain(`ALTER TABLE split_decisions ADD COLUMN ${column} `);
+    }
+    expect(sql).toContain('PRAGMA user_version = 10');
+  });
+
+  test('both decision writes bind them, and bind NULL for an ordinary split', async () => {
+    const base = {
+      id: 'd', transaction_id: 't', splitwise_expense_id: null, friend_ids: ['2'], friend_names: ['Sam'],
+      amount_each: 6.99, created_at: 'now',
+    };
+    await initDb();
+    mockDb.runAsync.mockClear();
+    await insertSplitDecision(base);
+    await upsertSplitDecision({
+      ...base, receipt_currency: 'INR', receipt_total: 1663, receipt_share: 631.08, charged_amount: 18.42,
+      fx_rate: 0.011, reference_fx_rate: 0.0108, reference_fx_date: '2026-12-18',
+    });
+    const [plain, rupee] = mockDb.runAsync.mock.calls;
+    expect(plain[1].slice(-7)).toEqual([null, null, null, null, null, null, null]);
+    expect(rupee[1].slice(-7)).toEqual(['INR', 1663, 631.08, 18.42, 0.011, 0.0108, '2026-12-18']);
+    for (const [sql, params] of [plain, rupee]) {
+      expect(sql.match(/\?/g)).toHaveLength(params.length);
+    }
+  });
 });

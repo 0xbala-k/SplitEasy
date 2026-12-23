@@ -14,6 +14,7 @@ import { VacationConflictError } from '@/lib/vacationErrors';
 import { useVacationStore } from '@/stores/vacationStore';
 import { useGroupStore } from '@/stores/groupStore';
 import { TransactionRow } from '@/components/TransactionRow';
+import { formatMoney, splitLine } from '@/lib/money';
 import { FriendPickerSheet } from '@/components/FriendPickerSheet';
 import { AddToVacationSheet } from '@/components/AddToVacationSheet';
 import { HistoryActionSheet } from '@/components/HistoryActionSheet';
@@ -498,16 +499,27 @@ function HistoryRecapRow({ item, onPress }: { item: HistoryItem; onPress: () => 
           </Text>
         ) : item.split && (
           <Text style={styles.recapSplit} numberOfLines={1}>
-            {item.split.friend_names.join(', ')} · ${item.split.amount_each.toFixed(2)} each
+            {splitLine(item)}
           </Text>
         )}
       </View>
-      <Text style={styles.recapAmount}>${item.amount.toFixed(2)}</Text>
+      {item.receipt ? (
+        <View style={styles.amountColumn}>
+          <Text style={styles.recapAmount}>
+            {formatMoney(Math.round(item.receipt.total * 100), item.receipt.currency)}
+          </Text>
+          <Text style={styles.chargedAmount}>${item.amount.toFixed(2)}</Text>
+        </View>
+      ) : (
+        <Text style={styles.recapAmount}>${item.amount.toFixed(2)}</Text>
+      )}
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
+  amountColumn: { alignItems: 'flex-end' },
+  chargedAmount: { fontSize: 12, color: Colors.textSecondary, marginTop: 2 },
   root: { flex: 1, backgroundColor: Colors.bg },
   notFound: { marginTop: 100, textAlign: 'center', color: Colors.textSecondary },
   header: {

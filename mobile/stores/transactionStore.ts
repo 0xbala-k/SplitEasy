@@ -18,6 +18,7 @@ import {
   revertReviewedAmount,
   deleteTransactionsByPlaidIds,
   getSplitDecision,
+  upsertSplitDecision,
   getMerchantBuckets,
   setTransactionBucket,
   getSplitwiseInbox,
@@ -38,6 +39,7 @@ import {
 } from '@/lib/db';
 import { Transaction, SplitDecision, ReviewItem, SplitwiseInboxItem } from '@/lib/types';
 import { Bucket } from '@/lib/buckets';
+import { impliedRate, toChargedCents } from '@/lib/fx';
 import { usePlaidStore } from '@/stores/plaidStore';
 import { useVacationStore } from '@/stores/vacationStore';
 import { useAuthStore, SPLITWISE_WATERMARK_KEY } from '@/stores/authStore';
@@ -271,6 +273,27 @@ export const useTransactionStore = create<TransactionState>((set, get) => ({
     // An absent decision has no friends to preserve — pushing forward would
     // rewrite the expense as owner-only, silently removing every participant.
     if (!decision) throw new Error('SPLIT_DECISION_MISSING');
+
+    // A split made in the receipt's currency is unaffected by what the bank
+    // finally charged: the rupees owed are the same. Only the dollar side
+    // moves, so nothing is pushed — pushing item.amount would overwrite a
+    // rupee expense with dollars.
+    if (decision.receipt_currency && decision.receipt_total) {
+      const chargedCents = Math.round(item.amount * 100);
+      const totalCents = Math.round(decision.receipt_total * 100);
+      const shareCents = Math.round((decision.receipt_share ?? 0) * 100);
+      await upsertSplitDecision({
+        ...decision,
+        charged_amount: item.amount,
+        fx_rate: impliedRate(chargedCents, totalCents),
+        amount_each: toChargedCents(shareCents, totalCents, chargedCents) / 100,
+      });
+      await clearReview(item.transaction_ids);
+      await get().loadReview();
+      await get().load();
+      return;
+    }
+
     const friendIds = decision.friend_ids;
     let friendShares: Record<string, number> | undefined;
     let groupId: string | undefined;

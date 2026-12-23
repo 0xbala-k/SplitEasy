@@ -49,6 +49,10 @@ jest.mock('@/stores/authStore', () => ({ useAuthStore: jest.fn() }));
 jest.mock('@/stores/transactionStore', () => ({ useTransactionStore: jest.fn() }));
 jest.mock('@/components/ToastProvider', () => ({ useToast: () => ({ show: jest.fn() }) }));
 jest.mock('@/lib/receiptScan', () => ({ scanReceipt: jest.fn() }));
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock')
+);
+jest.mock('@/lib/fx', () => ({ ...jest.requireActual('@/lib/fx'), fetchReferenceRate: jest.fn() }));
 // The queue's actual flush logic (network calls, retry bookkeeping) is
 // covered by splitwiseQueue's own tests (Task 13) — here it's fire-and-forget
 // noise from the component's perspective, so stub it out.
@@ -67,6 +71,8 @@ import { useTransactionStore } from '@/stores/transactionStore';
 import { useGroupStore } from '@/stores/groupStore';
 import { SplitDecision, SplitwiseGroup, Transaction } from '@/lib/types';
 import { Spacing } from '@/lib/theme';
+import { fetchReferenceRate } from '@/lib/fx';
+import { rupeeCharge, rupeeReceipt, rupeeReference } from '@/__fixtures__/rupeeReceipt';
 
 const mockGetExpense = splitwise.getExpense as jest.Mock;
 const mockGetGroups = splitwise.getGroups as jest.Mock;
@@ -1077,5 +1083,150 @@ describe('footer clearance', () => {
     });
     const listStyle = StyleSheet.flatten(screen.getByTestId('picker-list').props.contentContainerStyle);
     expect(listStyle.paddingBottom).toBe(84 + 34 + Spacing.lg);
+  });
+});
+
+// --- Rupee receipts on a dollar card ----------------------------------------
+describe('rupee receipts', () => {
+  const mockRate = fetchReferenceRate as jest.Mock;
+  const mockUnsplit = db.getNewTransactions as jest.Mock;
+  const dinner: Transaction = {
+    ...tx, id: 'dinner', merchant_name: 'UDUPI GARDEN', amount: rupeeCharge, date: '2026-12-19', status: 'new',
+  };
+  const cta = () => screen.getByLabelText('Add split to Splitwise');
+  const ctaDisabled = () => cta().props.accessibilityState.disabled;
+  const CONFIRM = 'This receipt belongs to this charge';
+
+  beforeEach(() => {
+    mockRate.mockResolvedValue(rupeeReference);
+    mockUnsplit.mockResolvedValue([dinner]);
+    mockScanReceipt.mockResolvedValue({ status: 'ok', receipt: rupeeReceipt });
+  });
+
+  async function scan(charge: Transaction = dinner, onSuccess = jest.fn()) {
+    render(<FriendPickerSheet transaction={charge} openToken={1} onSuccess={onSuccess} />);
+    fireEvent.press(screen.getByLabelText('Sam'));
+    fireEvent.press(screen.getByText('Receipt'));
+    fireEvent.press(screen.getByLabelText('Choose photo'));
+    const everyone = await screen.findAllByLabelText('Assign to everyone');
+    everyone.forEach((chip) => fireEvent.press(chip));
+    // Sam alone had the biryani: untick You.
+    fireEvent.press(screen.getAllByLabelText('You')[3]);
+    return onSuccess;
+  }
+
+  test('queues the expense in rupees and keeps the dollar charge on the split', async () => {
+    const onSuccess = await scan();
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    expect(screen.queryByLabelText(CONFIRM)).toBeNull();
+    fireEvent.press(cta());
+
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toEqual(expect.objectContaining({
+      amount: 1663, currency: 'INR', friendShares: { '2': 1031.92 },
+    }));
+    expect(mockCommitCombined.mock.calls[0][0]).toEqual([expect.objectContaining({
+      transaction_id: 'dinner',
+      amount_each: 6.99,               // my share in dollars, for spending totals
+      receipt_currency: 'INR', receipt_total: 1663, receipt_share: 631.08,
+      charged_amount: 18.42, fx_rate: 1842 / 166300,
+      reference_fx_rate: 0.010833, reference_fx_date: '2026-12-18',
+    })]);
+    expect(onSuccess).toHaveBeenCalledWith(6.99, '₹1,031.92');
+  });
+
+  test('shows rupees first, with the charge, the rate and dollar shares beneath', async () => {
+    await scan();
+    expect(await screen.findByText('$18.42 charged to your card')).toBeTruthy();
+    expect(screen.getByText('₹1,663.00')).toBeTruthy();
+    expect(await screen.findByText('Card rate ₹90.28 = $1 · Market ₹92.31 = $1')).toBeTruthy();
+    expect(screen.getByText('₹1,031.92')).toBeTruthy();
+    expect(screen.getByText('$11.43')).toBeTruthy();
+    expect(screen.getByText('₹631.08')).toBeTruthy();
+    expect(screen.getByText('$6.99')).toBeTruthy();
+  });
+
+  test('a charge more than 6% off must be confirmed by hand', async () => {
+    mockUnsplit.mockResolvedValue([dinner]);
+    await scan({ ...dinner, id: 'other', merchant_name: 'Taxi', amount: 25 });
+
+    await screen.findByLabelText(CONFIRM);
+    expect(screen.getByText(/39% more than this receipt converts to.*UDUPI GARDEN \(\$18\.42, Dec 19\) is a closer match/)).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+    fireEvent.press(screen.getByLabelText(CONFIRM));
+    expect(ctaDisabled()).toBe(false);
+
+    // Changing the receipt makes it a different pairing, so it asks again.
+    fireEvent.changeText(screen.getByLabelText('Tax'), '500');
+    fireEvent(screen.getByLabelText('Tax'), 'blur');
+    await waitFor(() => expect(ctaDisabled()).toBe(true));
+  });
+
+  test('a second charge that fits as well must be confirmed', async () => {
+    mockUnsplit.mockResolvedValue([dinner, { ...dinner, id: 'twin', merchant_name: 'Cafe', amount: 18.1 }]);
+    await scan();
+    expect(await screen.findByText(/Another charge fits this receipt too: Cafe/)).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+  });
+
+  test('with no exchange rate it falls back to confirming by hand', async () => {
+    mockRate.mockResolvedValue(null);
+    await scan();
+    expect(await screen.findByText(/Couldn't get an exchange rate/)).toBeTruthy();
+    fireEvent.press(screen.getByLabelText(CONFIRM));
+    fireEvent.press(cta());
+    await waitFor(() => expect(mockCommitCombined).toHaveBeenCalled());
+    expect(mockCommitCombined.mock.calls[0][0][0]).toMatchObject({
+      receipt_currency: 'INR', reference_fx_rate: null, reference_fx_date: null,
+    });
+  });
+
+  test('a misread currency can be corrected, which returns to the dollar flow', async () => {
+    await scan();
+    fireEvent.press(screen.getByLabelText('Receipt is in USD'));
+    expect(screen.queryByText(/charged to your card/)).toBeNull();
+    expect(screen.getByText('$18.42')).toBeTruthy();
+  });
+
+  test('a dollar receipt never asks for a rate and stores no receipt fields', async () => {
+    mockScanReceipt.mockResolvedValue({ status: 'ok', receipt: scannedReceipt });
+    render(<FriendPickerSheet transaction={{ ...dinner, amount: 39 }} openToken={1} onSuccess={jest.fn()} />);
+    fireEvent.press(screen.getByLabelText('Sam'));
+    fireEvent.press(screen.getByText('Receipt'));
+    fireEvent.press(screen.getByLabelText('Choose photo'));
+    fireEvent.press(await screen.findByLabelText('Assign to everyone'));
+    fireEvent.press(cta());
+    await waitFor(() => expect(mockCommitCombined).toHaveBeenCalled());
+    expect(mockRate).not.toHaveBeenCalled();
+    expect(mockCommitCombined.mock.calls[0][0][0]).not.toHaveProperty('receipt_currency');
+    expect(lastEnqueuedPayload()).toMatchObject({ amount: 39, currency: 'USD' });
+  });
+
+  test('editing a rupee split keeps it in rupees', async () => {
+    mockGetExpense.mockResolvedValue({ shares: { '1': 631.08, '2': 1031.92 }, groupId: null });
+    mockUpdateExpense.mockResolvedValue({ amount_each: 631.08 });
+    render(
+      <FriendPickerSheet
+        transaction={dinner}
+        mode="edit"
+        editDecision={{
+          ...decision, transaction_id: 'dinner', amount_each: 6.99,
+          receipt_currency: 'INR', receipt_total: 1663, receipt_share: 631.08, charged_amount: 18.42,
+          fx_rate: 1842 / 166300, reference_fx_rate: 0.010833, reference_fx_date: '2026-12-18',
+        }}
+        openToken={1}
+        onSuccess={jest.fn()}
+      />
+    );
+    expect(await screen.findByText('₹1,663.00')).toBeTruthy();
+    expect(screen.queryByLabelText(CONFIRM)).toBeNull();
+    fireEvent.press(cta());
+    await waitFor(() => expect(mockUpdateExpense).toHaveBeenCalledWith('exp1', expect.objectContaining({
+      amount: 1663, currency: 'INR',
+    })));
+    expect(mockRate).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({
+      receipt_currency: 'INR', receipt_total: 1663, charged_amount: 18.42, reference_fx_rate: 0.010833,
+    })));
   });
 });
