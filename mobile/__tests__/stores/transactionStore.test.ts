@@ -28,7 +28,7 @@ import { useTransactionStore, SPLITWISE_WATERMARK_KEY, scaleFriendShares } from 
 import { WorkerError } from '@/lib/worker';
 import * as splitwise from '@/lib/splitwise';
 import { SplitwiseAuthError, getExpensesUpdatedAfter, deleteExpense, getExpense, updateExpense } from '@/lib/splitwise';
-import { getLocalExpenseState, upsertInboxItem, updateImportedExpense, deleteImportedExpense, acceptSplitwiseExpense, updateTransactionFields, updateInboxItemFields, getNewTransactions, clearReview, deleteTransactionsByPlaidIds, revertReviewedAmount, getSplitDecision } from '@/lib/db';
+import { getLocalExpenseState, upsertInboxItem, updateImportedExpense, deleteImportedExpense, acceptSplitwiseExpense, updateTransactionFields, updateInboxItemFields, getNewTransactions, clearReview, deleteTransactionsByPlaidIds, revertReviewedAmount, getSplitDecision, upsertSplitDecision } from '@/lib/db';
 import { SplitwiseInboxItem, ReviewItem } from '@/lib/types';
 
 const mockGetNew = db.getNewTransactions as jest.Mock;
@@ -737,6 +737,23 @@ describe('acceptReview', () => {
     await useTransactionStore.getState().acceptReview(reviewItem());
 
     expect(updateExpense).toHaveBeenCalledWith('e1', expect.objectContaining({ groupId: '999' }));
+  });
+
+  test('a rupee split only updates its dollar side, never the Splitwise expense', async () => {
+    (getSplitDecision as jest.Mock).mockResolvedValue({
+      id: 'd1', transaction_id: 'p1', splitwise_expense_id: 'e1',
+      friend_ids: ['f1'], friend_names: ['Alice'], amount_each: 6.99, created_at: '2026-12-18T00:00:00Z',
+      receipt_currency: 'INR', receipt_total: 1663, receipt_share: 631.08, charged_amount: 18.42,
+    });
+
+    await useTransactionStore.getState().acceptReview(reviewItem({ amount: 18.6, amount_changed_from: 18.42 }));
+
+    expect(updateExpense).not.toHaveBeenCalled();
+    expect(upsertSplitDecision).toHaveBeenCalledWith(expect.objectContaining({
+      receipt_total: 1663, receipt_share: 631.08,
+      charged_amount: 18.6, fx_rate: 1860 / 166300, amount_each: 7.06,
+    }));
+    expect(clearReview).toHaveBeenCalledWith(['p1']);
   });
 
   test('refuses to push when the split has not reached Splitwise yet', async () => {

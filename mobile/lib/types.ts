@@ -108,6 +108,17 @@ export interface SplitDecision {
   amount_each: number;
   created_at: string;
   description?: string;          // custom title; falls back to merchant_name for display
+  // Set only when the receipt was in another currency than the charge (a rupee
+  // receipt on a dollar card). The Splitwise expense is then in
+  // receipt_currency, while amount_each stays in the transaction's currency so
+  // spending totals never mix the two.
+  receipt_currency?: string | null;    // ISO code, e.g. "INR"
+  receipt_total?: number | null;       // expense cost, in receipt_currency
+  receipt_share?: number | null;       // the user's own share, in receipt_currency
+  charged_amount?: number | null;      // what the bank charged, e.g. USD
+  fx_rate?: number | null;             // implied: charged_amount / receipt_total
+  reference_fx_rate?: number | null;   // market rate it was checked against
+  reference_fx_date?: string | null;   // "YYYY-MM-DD" that rate was published
 }
 
 export type PendingOpType = 'create' | 'update' | 'delete';
@@ -182,6 +193,8 @@ export interface HistoryItem {
   date: string;
   status: TransactionStatus;
   split?: { friend_names: string[]; amount_each: number };
+  /** Present when the split was made in the receipt's own currency. */
+  receipt?: { currency: string; total: number; my_share: number };
   combined?: { expense_id: string; transaction_ids: string[]; count: number };
   // Spending bucket, for the tag on the row. A combined row carries its first
   // member's bucket; re-tagging the row moves every member.
@@ -204,6 +217,8 @@ export interface ReviewItem {
   date: string;
   reason: ReviewReason;
   split: { friend_names: string[]; amount_each: number };
+  /** Present when the split was made in the receipt's own currency. */
+  receipt?: { currency: string; total: number; my_share: number };
   /**
    * Splitwise's id for the expense, or null while the split's create is still
    * queued (see pending_splitwise_ops). This is the ONLY field any Splitwise
@@ -268,6 +283,10 @@ export interface ParsedItem {
 
 export interface ParsedReceipt {
   merchant: string | null;
+  // Optional: a Worker deployed before rupee receipts does not send these.
+  currency?: string;
+  date?: string | null;
+  round_off_cents?: number;
   items: ParsedItem[];
   subtotal_cents: number | null;
   tax_cents: number;

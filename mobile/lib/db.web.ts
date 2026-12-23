@@ -14,6 +14,7 @@ import { Bucket, BucketSource, resolveBucket, normalizeMerchant } from '@/lib/bu
 import { SpendRow } from '@/lib/spend';
 import { applyLocks, addLocks, parseLocks, serializeLocks, removeLocks } from '@/lib/editLocks';
 import { collapseOps } from '@/lib/splitwiseQueue';
+import { receiptFieldsOf } from '@/lib/fx';
 
 const DB_NAME = 'spliteasy';
 // v6 added the splitwise_friends / splitwise_groups caches and the pending_ops
@@ -175,6 +176,7 @@ function groupHistoryRows(rows: Transaction[], decisions: SplitDecision[]): Hist
           date: t.date,
           status: 'split',
           split: { friend_names: d.friend_names ?? [], amount_each: d.amount_each ?? 0 },
+          ...receiptFieldsOf(d),
           bucket: t.bucket ?? null,
           vacation_id: t.vacation_id ?? null,
           source: t.source ?? 'plaid',
@@ -193,7 +195,7 @@ function groupHistoryRows(rows: Transaction[], decisions: SplitDecision[]): Hist
         date: t.date,
         status: t.status,
         ...(t.status === 'split' && d?.friend_names
-          ? { split: { friend_names: d.friend_names, amount_each: d.amount_each ?? 0 } }
+          ? { split: { friend_names: d.friend_names, amount_each: d.amount_each ?? 0 }, ...receiptFieldsOf(d) }
           : {}),
         bucket: t.bucket ?? null,
         vacation_id: t.vacation_id ?? null,
@@ -274,6 +276,7 @@ function groupReviewRows(rows: Transaction[], decisions: SplitDecision[]): Revie
         date: t.date,
         reason: (t.review_reason as ReviewReason) ?? 'amount_changed',
         split: { friend_names: d?.friend_names ?? [], amount_each: d?.amount_each ?? 0 },
+        ...receiptFieldsOf(d),
         splitwise_expense_id: d?.splitwise_expense_id ?? null,
         expense_id: d?.splitwise_expense_id ?? t.id,
         transaction_ids: flagged ? [t.id] : [],

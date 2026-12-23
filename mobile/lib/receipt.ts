@@ -21,6 +21,8 @@ export interface ReceiptComputeInput {
   items: ReceiptItem[];
   taxCents: number;
   tipCents: number;
+  /** Signed "Round off" line, common on Indian bills. Apportioned like tax. */
+  roundOffCents?: number;
 }
 
 export interface ReceiptComputeResult {
@@ -36,7 +38,7 @@ export interface ReceiptComputeResult {
   // the true entered/scanned total before assignment is complete — see
   // FriendPickerSheet's `ReceiptSummary itemsTotalCents` prop.
   enteredItemsTotalCents: number;
-  receiptTotalCents: number; // items + tax + tip
+  receiptTotalCents: number; // items + tax + tip + round-off
   unassignedItemIds: string[];
 }
 
@@ -83,7 +85,7 @@ export function distribute(totalCents: number, weights: number[]): number[] {
 }
 
 export function computeReceiptShares(input: ReceiptComputeInput): ReceiptComputeResult {
-  const { ownerId, friendIds, items, taxCents, tipCents } = input;
+  const { ownerId, friendIds, items, taxCents, tipCents, roundOffCents = 0 } = input;
   const participantIds = [ownerId, ...friendIds];
 
   const itemSubtotalCents: Record<string, number> = {};
@@ -120,6 +122,8 @@ export function computeReceiptShares(input: ReceiptComputeInput): ReceiptCompute
     taxShareCents[pid] = taxShares[i];
   });
 
+  const roundOffShares = distribute(roundOffCents, taxWeights);
+
   const tipShares = distribute(
     tipCents,
     participantIds.map(() => 1)
@@ -130,11 +134,12 @@ export function computeReceiptShares(input: ReceiptComputeInput): ReceiptCompute
   });
 
   const totalPerParticipantCents: Record<string, number> = {};
-  participantIds.forEach((pid) => {
-    totalPerParticipantCents[pid] = itemSubtotalCents[pid] + taxShareCents[pid] + tipShareCents[pid];
+  participantIds.forEach((pid, i) => {
+    totalPerParticipantCents[pid] =
+      itemSubtotalCents[pid] + taxShareCents[pid] + tipShareCents[pid] + roundOffShares[i];
   });
 
-  const receiptTotalCents = itemsTotalCents + taxCents + tipCents;
+  const receiptTotalCents = itemsTotalCents + taxCents + tipCents + roundOffCents;
 
   return {
     participantIds,

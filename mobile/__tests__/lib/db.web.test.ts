@@ -1622,3 +1622,20 @@ describe('revertReviewedAmount', () => {
     expect(row.edited_fields).toEqual(['amount', 'merchant_name']);
   });
 });
+
+test('a rupee split keeps its receipt fields through commit, rekey, history and review (web)', async () => {
+  globalThis.indexedDB = new IDBFactory();
+  resetDbForTests();
+  await upsertTransactions([plaidTx('pend', { amount: 18.42, pending: true })]);
+  const fx = {
+    receipt_currency: 'INR', receipt_total: 1663, receipt_share: 631.08, charged_amount: 18.42,
+    fx_rate: 1842 / 166300, reference_fx_rate: 0.010833, reference_fx_date: '2026-12-18',
+  };
+  await persistCombinedSplit([decision('pend', { amount_each: 6.99, ...fx })]);
+  await rekeyTransaction('pend', plaidTx('posted', { amount: 18.6, pending_transaction_id: 'pend' }));
+
+  const receipt = { currency: 'INR', total: 1663, my_share: 631.08 };
+  expect(await getSplitDecision('posted')).toMatchObject(fx);
+  expect(await getHistoryTransactions()).toEqual([expect.objectContaining({ id: 'posted', amount: 18.6, receipt })]);
+  expect(await getReviewTransactions()).toEqual([expect.objectContaining({ amount_changed_from: 18.42, receipt })]);
+});

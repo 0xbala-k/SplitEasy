@@ -9,6 +9,7 @@ import { Bucket, BucketSource, resolveBucket, normalizeMerchant } from '@/lib/bu
 import { SpendRow } from '@/lib/spend';
 import { applyLocks, addLocks, parseLocks, serializeLocks, removeLocks } from '@/lib/editLocks';
 import { collapseOps } from '@/lib/splitwiseQueue';
+import { receiptFieldsOf } from '@/lib/fx';
 
 let _db: SQLite.SQLiteDatabase | null = null;
 let _opening: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -189,11 +190,23 @@ async function openDatabase(): Promise<SQLite.SQLiteDatabase> {
       );
     `);
   }
+  if (version < 10) {
+    // Rupee receipts on a dollar card. Ungated for the same reason as
+    // vacation_id above: not in the base CREATE TABLE. All NULL for every
+    // split whose receipt and charge share a currency.
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN receipt_currency TEXT;`);
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN receipt_total REAL;`);
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN receipt_share REAL;`);
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN charged_amount REAL;`);
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN fx_rate REAL;`);
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN reference_fx_rate REAL;`);
+    await d.execAsync(`ALTER TABLE split_decisions ADD COLUMN reference_fx_date TEXT;`);
+  }
   // Only stamp when a migration actually ran, to avoid a file-header write on
   // every cold start. Keep the literal in sync with the highest block above:
   // when adding a `version < N` block, bump this to N.
-  if (version < 9) {
-    await d.execAsync(`PRAGMA user_version = 9;`);
+  if (version < 10) {
+    await d.execAsync(`PRAGMA user_version = 10;`);
   }
   return d;
 }
@@ -216,12 +229,14 @@ export async function getTransactionsByIds(ids: string[]): Promise<Transaction[]
   return rows.map((r) => ({ ...r, pending: r.pending === 1, edited_fields: parseLocks(r.edited_fields) }));
 }
 
+type ReceiptColumns = Pick<SplitDecision, 'receipt_currency' | 'receipt_total' | 'receipt_share'>;
+
 type HistoryRow = Transaction & {
   splitwise_expense_id: string | null;
   description: string | null;
   friend_names: string | null;
   amount_each: number | null;
-};
+} & ReceiptColumns;
 
 function groupHistoryRows(rows: HistoryRow[]): HistoryItem[] {
   const items: HistoryItem[] = [];
@@ -247,6 +262,7 @@ function groupHistoryRows(rows: HistoryRow[]): HistoryItem[] {
             friend_names: r.friend_names ? JSON.parse(r.friend_names) : [],
             amount_each: r.amount_each ?? 0,
           },
+          ...receiptFieldsOf(r),
           bucket: r.bucket ?? null,
           vacation_id: r.vacation_id ?? null,
           source: r.source ?? 'plaid',
@@ -265,7 +281,7 @@ function groupHistoryRows(rows: HistoryRow[]): HistoryItem[] {
         date: r.date,
         status: r.status,
         ...(r.status === 'split' && r.friend_names
-          ? { split: { friend_names: JSON.parse(r.friend_names), amount_each: r.amount_each ?? 0 } }
+          ? { split: { friend_names: JSON.parse(r.friend_names), amount_each: r.amount_each ?? 0 }, ...receiptFieldsOf(r) }
           : {}),
         bucket: r.bucket ?? null,
         vacation_id: r.vacation_id ?? null,
@@ -288,7 +304,8 @@ function groupHistoryRows(rows: HistoryRow[]): HistoryItem[] {
 
 export async function getHistoryTransactions(): Promise<HistoryItem[]> {
   const rows = await (await dbReady()).getAllAsync<HistoryRow>(
-    `SELECT t.*, s.splitwise_expense_id, s.description, s.friend_names, s.amount_each
+    `SELECT t.*, s.splitwise_expense_id, s.description, s.friend_names, s.amount_each,
+            s.receipt_currency, s.receipt_total, s.receipt_share
      FROM transactions t
      LEFT JOIN split_decisions s ON s.transaction_id = t.id
      WHERE t.status IN ('split','skipped')
@@ -302,7 +319,7 @@ type ReviewRow = Transaction & {
   splitwise_expense_id: string | null;
   friend_names: string | null;
   amount_each: number | null;
-};
+} & ReceiptColumns;
 
 // null + null stays null (nothing to show); otherwise nulls contribute 0, so
 // a combined split where only some members changed amount still sums correctly.
@@ -357,6 +374,7 @@ function groupReviewRows(rows: ReviewRow[]): ReviewItem[] {
           friend_names: r.friend_names ? JSON.parse(r.friend_names) : [],
           amount_each: r.amount_each ?? 0,
         },
+        ...receiptFieldsOf(r),
         splitwise_expense_id: r.splitwise_expense_id,
         expense_id: r.splitwise_expense_id ?? r.id,
         transaction_ids: flagged ? [r.id] : [],
@@ -386,7 +404,8 @@ export async function getReviewTransactions(): Promise<ReviewItem[]> {
   // sees the flagged rows, and a combined split's total is understated by
   // whatever its unflagged siblings are still worth (see Critical 1).
   const rows = await (await dbReady()).getAllAsync<ReviewRow>(
-    `SELECT t.*, s.splitwise_expense_id, s.friend_names, s.amount_each
+    `SELECT t.*, s.splitwise_expense_id, s.friend_names, s.amount_each,
+            s.receipt_currency, s.receipt_total, s.receipt_share
      FROM transactions t
      LEFT JOIN split_decisions s ON s.transaction_id = t.id
      WHERE t.review_reason IS NOT NULL
@@ -457,7 +476,8 @@ export async function getVacationPendingTransactions(vacationId: string): Promis
 
 export async function getVacationHistory(vacationId: string): Promise<HistoryItem[]> {
   const rows = await (await dbReady()).getAllAsync<HistoryRow>(
-    `SELECT t.*, s.splitwise_expense_id, s.description, s.friend_names, s.amount_each
+    `SELECT t.*, s.splitwise_expense_id, s.description, s.friend_names, s.amount_each,
+            s.receipt_currency, s.receipt_total, s.receipt_share
      FROM transactions t
      LEFT JOIN split_decisions s ON s.transaction_id = t.id
      WHERE t.status IN ('split','skipped') AND t.vacation_id = ?
@@ -729,7 +749,8 @@ export async function restoreTransaction(id: string): Promise<void> {
 /** Excluded rows, shaped like history rows so the History list can render them. */
 export async function getExcludedTransactions(): Promise<HistoryItem[]> {
   const rows = await (await dbReady()).getAllAsync<HistoryRow>(
-    `SELECT t.*, s.splitwise_expense_id, s.description, s.friend_names, s.amount_each
+    `SELECT t.*, s.splitwise_expense_id, s.description, s.friend_names, s.amount_each,
+            s.receipt_currency, s.receipt_total, s.receipt_share
      FROM transactions t
      LEFT JOIN split_decisions s ON s.transaction_id = t.id
      WHERE t.status = 'excluded'
@@ -934,12 +955,22 @@ export async function getSplitDecision(transactionId: string): Promise<SplitDeci
   };
 }
 
+// Bound after `description`, in the column order both writes below share.
+function receiptParams(d: SplitDecision): (string | number | null)[] {
+  return [
+    d.receipt_currency ?? null, d.receipt_total ?? null, d.receipt_share ?? null,
+    d.charged_amount ?? null, d.fx_rate ?? null,
+    d.reference_fx_rate ?? null, d.reference_fx_date ?? null,
+  ];
+}
+
 export async function insertSplitDecision(
   decision: SplitDecision
 ): Promise<void> {
   await (await dbReady()).runAsync(
-    `INSERT INTO split_decisions (id, transaction_id, splitwise_expense_id, friend_ids, friend_names, amount_each, created_at, description)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO split_decisions (id, transaction_id, splitwise_expense_id, friend_ids, friend_names, amount_each, created_at, description,
+       receipt_currency, receipt_total, receipt_share, charged_amount, fx_rate, reference_fx_rate, reference_fx_date)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       decision.id,
       decision.transaction_id,
@@ -949,20 +980,29 @@ export async function insertSplitDecision(
       decision.amount_each,
       decision.created_at,
       decision.description ?? null,
+      ...receiptParams(decision),
     ]
   );
 }
 
 export async function upsertSplitDecision(decision: SplitDecision): Promise<void> {
   await (await dbReady()).runAsync(
-    `INSERT INTO split_decisions (id, transaction_id, splitwise_expense_id, friend_ids, friend_names, amount_each, created_at, description)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO split_decisions (id, transaction_id, splitwise_expense_id, friend_ids, friend_names, amount_each, created_at, description,
+       receipt_currency, receipt_total, receipt_share, charged_amount, fx_rate, reference_fx_rate, reference_fx_date)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(transaction_id) DO UPDATE SET
        splitwise_expense_id = excluded.splitwise_expense_id,
        friend_ids = excluded.friend_ids,
        friend_names = excluded.friend_names,
        amount_each = excluded.amount_each,
-       description = excluded.description`,
+       description = excluded.description,
+       receipt_currency = excluded.receipt_currency,
+       receipt_total = excluded.receipt_total,
+       receipt_share = excluded.receipt_share,
+       charged_amount = excluded.charged_amount,
+       fx_rate = excluded.fx_rate,
+       reference_fx_rate = excluded.reference_fx_rate,
+       reference_fx_date = excluded.reference_fx_date`,
     [
       decision.id,
       decision.transaction_id,
@@ -972,6 +1012,7 @@ export async function upsertSplitDecision(decision: SplitDecision): Promise<void
       decision.amount_each,
       decision.created_at,
       decision.description ?? null,
+      ...receiptParams(decision),
     ]
   );
 }
