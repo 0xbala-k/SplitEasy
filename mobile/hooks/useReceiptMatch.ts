@@ -12,34 +12,40 @@ export type ReceiptMatch =
   | { status: 'ok' }
   | { status: 'confirm'; message: string };
 
-interface Options {
-  /** False unless the receipt and the charge are in different currencies. */
+interface LookupOptions {
+  /** False unless the split and the charge are in different currencies. */
   enabled: boolean;
   charge: Transaction | undefined;
   receiptCurrency: string;
-  receiptTotalCents: number;
   /** As printed; null when unread or entered by hand. */
   receiptDate: string | null;
   /**
-   * The rupee total was typed in rather than read off a receipt. There is then
-   * no receipt to have mixed up with another charge, only an amount to get
-   * wrong, so other charges are not considered.
+   * The rupee total was converted or typed in rather than read off a receipt.
+   * There is then no receipt to have mixed up with another charge, only an
+   * amount to get wrong, so other charges are not considered.
    */
   typed: boolean;
-  /** The split being edited, while its original receipt still applies. */
+  /** The split being edited, while its original total still applies. */
   saved: SplitDecision | null;
 }
 
+export interface RateLookup {
+  status: 'idle' | 'loading' | 'done';
+  /** Null while loading, or when no rate could be had. */
+  reference: ReferenceRate | null;
+  /** The day the rate is for. */
+  date: string | null;
+  /** Other unsplit charges the receipt might belong to instead. */
+  others: Transaction[];
+}
+
 /**
- * Does this receipt belong to the charge the user opened?
- *
- * The user picked the charge, so this never re-targets the split — it only
- * decides whether the pairing is safe to accept silently or has to be
- * confirmed by hand.
+ * The market rate for a split's day. Separate from the match below because the
+ * rate comes first: without a receipt, the rupee total is converted from it.
  */
-export function useReceiptMatch({
-  enabled, charge, receiptCurrency, receiptTotalCents, receiptDate, typed, saved,
-}: Options): { match: ReceiptMatch; reference: ReferenceRate | null } {
+export function useRateLookup({
+  enabled, charge, receiptCurrency, receiptDate, typed, saved,
+}: LookupOptions): RateLookup {
   // Keyed so a result that lands after the receipt changed is ignored.
   const [loaded, setLoaded] = useState<{
     key: string; reference: ReferenceRate | null; others: Transaction[];
@@ -80,15 +86,44 @@ export function useReceiptMatch({
     [saved]
   );
   const current = loaded?.key === key ? loaded : null;
-  const reference = saved ? savedReference : current?.reference ?? null;
 
-  const match = useMemo<ReceiptMatch>(() => {
-    if (!enabled || !charge || !date) return { status: 'ok' };
+  return useMemo<RateLookup>(() => {
+    if (saved) return { status: 'done', reference: savedReference, date, others: [] };
+    if (!needsLookup) return { status: 'idle', reference: null, date, others: [] };
+    if (!current) return { status: 'loading', reference: null, date, others: [] };
+    return { status: 'done', reference: current.reference, date, others: current.others };
+  }, [saved, savedReference, needsLookup, current, date]);
+}
+
+interface MatchOptions {
+  charge: Transaction | undefined;
+  /** 0 when there is no foreign total to check. */
+  receiptTotalCents: number;
+  typed: boolean;
+  saved: SplitDecision | null;
+  lookup: RateLookup;
+}
+
+/**
+ * Does this receipt belong to the charge the user opened?
+ *
+ * The user picked the charge, so this never re-targets the split — it only
+ * decides whether the pairing is safe to accept silently or has to be
+ * confirmed by hand.
+ */
+export function useReceiptMatch({
+  charge, receiptTotalCents, typed, saved, lookup,
+}: MatchOptions): ReceiptMatch {
+  const { status, reference, date, others } = lookup;
+  const chargeCurrency = charge?.currency ?? 'USD';
+
+  return useMemo<ReceiptMatch>(() => {
+    if (receiptTotalCents <= 0 || !charge || !date) return { status: 'ok' };
     const chargedCents = Math.round(charge.amount * 100);
     // Already vetted when it was first split, unless the bank has since
     // changed the amount.
     if (saved && Math.round((saved.charged_amount ?? 0) * 100) === chargedCents) return { status: 'ok' };
-    if (!saved && !current) return { status: 'checking' };
+    if (status !== 'done') return { status: 'checking' };
     if (!reference) {
       return {
         status: 'confirm',
@@ -96,7 +131,6 @@ export function useReceiptMatch({
       };
     }
 
-    const others = current?.others ?? [];
     const candidates: ChargeCandidate[] = [charge, ...others];
     const result = matchReceipt({ totalCents: receiptTotalCents, date }, candidates, reference, chargeCurrency);
     if (result.status === 'matched' && result.id === charge.id) return { status: 'ok' };
@@ -122,7 +156,5 @@ export function useReceiptMatch({
       status: 'confirm',
       message: `The receipt is dated ${formatDayLabel(date)}, but the charge is from ${formatDayLabel(charge.date)}.`,
     };
-  }, [enabled, charge, date, saved, current, reference, receiptTotalCents, chargeCurrency, typed]);
-
-  return { match, reference };
+  }, [charge, date, saved, status, reference, others, receiptTotalCents, chargeCurrency, typed]);
 }

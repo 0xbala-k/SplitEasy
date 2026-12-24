@@ -59,7 +59,7 @@ jest.mock('@/lib/fx', () => ({ ...jest.requireActual('@/lib/fx'), fetchReference
 jest.mock('@/lib/splitwiseQueue', () => ({ flushQueue: jest.fn() }));
 
 import { StyleSheet } from 'react-native';
-import { render, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, render, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { FriendPickerSheet } from '@/components/FriendPickerSheet';
 import * as db from '@/lib/db';
 import * as splitwise from '@/lib/splitwise';
@@ -1376,7 +1376,76 @@ describe('rupee splits without a receipt', () => {
     expect(mockCreateExpense).not.toHaveBeenCalled();
   });
 
-  test('cannot be submitted until a rupee total is entered', async () => {
+  test('the charge is converted at the rate for its day, ready to submit', async () => {
+    mockRate.mockResolvedValue({ rate: 0.010833, date: '2026-06-09' });
+    open();
+    expect(ctaDisabled()).toBe(true);
+    expect(screen.getByText('Converting…')).toBeTruthy();
+    // $20 / 0.010833
+    await waitFor(() => expect(screen.getByLabelText('Total in rupees').props.value).toBe('1,846.21'));
+    expect(mockRate).toHaveBeenCalledWith('2026-06-10', 'INR', 'USD');
+    expect(screen.getByText('Converted at ₹92.31 = $1 (Jun 9). Edit if you know the exact amount.')).toBeTruthy();
+    expect(screen.queryByLabelText(CONFIRM)).toBeNull();
+    fireEvent.press(cta());
+
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({ amount: 1846.21, currency: 'INR' });
+    expect(mockCommitCombined.mock.calls[0][0][0]).toMatchObject({
+      amount_each: 10, receipt_total: 1846.21, charged_amount: 20, reference_fx_rate: 0.010833,
+    });
+  });
+
+  test('a correction replaces the conversion and is kept', async () => {
+    open();
+    await waitFor(() => expect(screen.getByLabelText('Total in rupees').props.value).toBe('2,000.00'));
+    typeTotal('1950');
+    expect(screen.queryByText(/Converted at/)).toBeNull();
+    expect(screen.getByText('₹1,950.00')).toBeTruthy();
+    expect(screen.getByText('Card rate ₹97.50 = $1 · Market ₹100.00 = $1')).toBeTruthy();
+    expect(ctaDisabled()).toBe(false);
+  });
+
+  test('something typed before the rate arrives is not overwritten', async () => {
+    let arrive: (r: unknown) => void = () => {};
+    mockRate.mockReturnValue(new Promise((resolve) => { arrive = resolve; }));
+    open();
+    typeTotal('1950');
+    await act(async () => arrive({ rate: 0.01, date: '2026-06-10' }));
+    expect(screen.getByText('₹1,950.00')).toBeTruthy();
+  });
+
+  test('a conversion that arrives late fills a field already focused, and custom amounts', async () => {
+    let arrive: (r: unknown) => void = () => {};
+    mockRate.mockReturnValue(new Promise((resolve) => { arrive = resolve; }));
+    open();
+    fireEvent.press(screen.getByText('Custom'));
+    fireEvent(screen.getByLabelText('Total in rupees'), 'focus');
+    await act(async () => arrive({ rate: 0.01, date: '2026-06-10' }));
+    expect(screen.getByLabelText('Total in rupees').props.value).toBe('2,000.00');
+    expect(screen.getByLabelText("Sam's share amount").props.value).toBe('1000.00');
+  });
+
+  test('switching to dollars and back converts again', async () => {
+    open();
+    typeTotal('1950');
+    fireEvent.press(screen.getByLabelText('Split in USD'));
+    fireEvent.press(screen.getByLabelText('Split in INR'));
+    await waitFor(() => expect(screen.getByLabelText('Total in rupees').props.value).toBe('2,000.00'));
+  });
+
+  test('with no rate it asks for the total, and to confirm it', async () => {
+    mockRate.mockResolvedValue(null);
+    open();
+    expect(await screen.findByText('No exchange rate available. Enter the rupee total.')).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+    typeTotal('2000');
+    expect(await screen.findByText(/Couldn't get an exchange rate to check this amount/)).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+    fireEvent.press(screen.getByLabelText(CONFIRM));
+    expect(ctaDisabled()).toBe(false);
+  });
+
+  test('cannot be submitted while the rupee total is cleared or invalid', async () => {
     open();
     expect(ctaDisabled()).toBe(true);
     expect(screen.queryByText(/each ·/)).toBeNull();
@@ -1478,6 +1547,7 @@ describe('rupee splits without a receipt', () => {
     test('the rupee total can be corrected, and is checked again', async () => {
       await edit(rupeeDecision, { '1': 1000, '2': 1000 });
       expect(screen.getByLabelText('Total in rupees').props.value).toBe('2,000.00');
+      expect(mockRate).not.toHaveBeenCalled(); // the saved total, not a conversion
       typeTotal('2100');
       await waitFor(() => expect(ctaDisabled()).toBe(false));
       expect(mockRate).toHaveBeenCalled();
@@ -1503,10 +1573,9 @@ describe('rupee splits without a receipt', () => {
       })));
     });
 
-    test('a dollar split can be turned into rupees', async () => {
+    test('a dollar split can be turned into rupees, converted', async () => {
       await edit(decision, { '1': 10, '2': 10 });
       fireEvent.press(screen.getByLabelText('Split in INR'));
-      typeTotal('2000');
       await waitFor(() => expect(ctaDisabled()).toBe(false));
       fireEvent.press(cta());
       await waitFor(() => expect(mockUpdateExpense).toHaveBeenCalledWith('exp1', expect.objectContaining({
