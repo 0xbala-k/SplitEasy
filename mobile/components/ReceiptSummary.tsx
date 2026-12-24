@@ -12,6 +12,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { BottomSheetTextInput } from '@gorhom/bottom-sheet';
 import { Ionicons } from '@expo/vector-icons';
 import { currencySymbol, formatMoney, parseAmount } from '@/lib/money';
+import { CurrencyToggle } from '@/components/CurrencyToggle';
 import { Colors, Radius, Spacing } from '@/lib/theme';
 
 interface Props {
@@ -128,24 +129,7 @@ export function ReceiptSummary({
   return (
     <View style={styles.container}>
       {onChangeCurrency && (
-        <View style={styles.currencyRow}>
-          <Text style={styles.fieldLabel}>Receipt in</Text>
-          {['USD', 'INR'].map((c) => (
-            <Pressable
-              key={c}
-              style={[styles.currencyChip, currency === c && styles.currencyChipActive]}
-              onPress={() => onChangeCurrency(c)}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityState={{ selected: currency === c }}
-              accessibilityLabel={`Receipt is in ${c}`}
-            >
-              <Text style={[styles.currencyText, currency === c && styles.currencyTextActive]}>
-                {currencySymbol(c)} {c}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
+        <CurrencyToggle label="Receipt in" currency={currency} onChange={onChangeCurrency} />
       )}
       <View style={styles.itemsRow}>
         <Text style={styles.itemsLabel}>Items {formatMoney(itemsTotalCents, currency)}</Text>
@@ -201,18 +185,6 @@ export function ReceiptSummary({
 const styles = StyleSheet.create({
   container: { marginBottom: Spacing.md },
 
-  currencyRow: { flexDirection: 'row', alignItems: 'center', marginBottom: Spacing.sm },
-  currencyChip: {
-    borderRadius: Radius.full,
-    borderWidth: 1,
-    borderColor: Colors.border,
-    paddingVertical: 5,
-    paddingHorizontal: Spacing.md,
-    marginLeft: Spacing.xs,
-  },
-  currencyChipActive: { backgroundColor: Colors.primary, borderColor: Colors.primary },
-  currencyText: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary },
-  currencyTextActive: { color: Colors.textInverse },
   mismatchText: { fontSize: 13, color: Colors.error, marginBottom: Spacing.md },
 
   itemsRow: {

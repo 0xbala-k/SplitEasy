@@ -13,11 +13,13 @@ interface Props {
   impliedRate: number;
   reference: ReferenceRate | null;
   match: ReceiptMatch;
+  /** What the user vouches for by ticking the warning. */
+  confirmLabel: string;
   confirmed: boolean;
   onChangeConfirmed: (value: boolean) => void;
 }
 
-export function FxSummary({ impliedRate, reference, match, confirmed, onChangeConfirmed }: Props) {
+export function FxSummary({ impliedRate, reference, match, confirmLabel, confirmed, onChangeConfirmed }: Props) {
   return (
     <View style={styles.container}>
       <Text style={styles.rates}>
@@ -31,11 +33,11 @@ export function FxSummary({ impliedRate, reference, match, confirmed, onChangeCo
           onPress={() => onChangeConfirmed(!confirmed)}
           accessibilityRole="checkbox"
           accessibilityState={{ checked: confirmed }}
-          accessibilityLabel="This receipt belongs to this charge"
+          accessibilityLabel={confirmLabel}
         >
           <View style={styles.warningText}>
             <Text style={styles.message}>{match.message}</Text>
-            <Text style={styles.action}>This receipt belongs to this charge</Text>
+            <Text style={styles.action}>{confirmLabel}</Text>
           </View>
           <View style={[styles.checkbox, confirmed && styles.checkboxOn]}>
             {confirmed && <Ionicons name="checkmark" size={13} color={Colors.textInverse} />}
