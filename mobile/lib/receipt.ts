@@ -11,8 +11,27 @@ export interface ReceiptItem {
   id: string; // local id, e.g. from a generateId() helper already used elsewhere in the codebase
   name: string;
   priceCents: number; // line total (quantity already multiplied in)
-  quantity?: number; // display only
-  assignees: string[]; // participant ids; [] = unassigned
+  quantity?: number; // how many units priceCents covers; see itemQuantity()
+  assignees: string[]; // participant ids sharing equally; [] = unassigned
+  // Participant id → units taken. When set, the item is split by count and
+  // `assignees` is ignored (but kept, so switching back to equal restores it).
+  units?: Record<string, number>;
+}
+
+/** The item's unit count. Unknown, zero or fractional (1.5 kg) counts as one. */
+export function itemQuantity(item: ReceiptItem): number {
+  const q = item.quantity;
+  return q !== undefined && Number.isInteger(q) && q > 0 ? q : 1;
+}
+
+/** Units still to hand out in a by-count split; negative if over-assigned. */
+export function unitsRemaining(item: ReceiptItem): number {
+  const taken = Object.values(item.units ?? {}).reduce((a, b) => a + b, 0);
+  return itemQuantity(item) - taken;
+}
+
+function isFullyAssigned(item: ReceiptItem): boolean {
+  return item.units ? unitsRemaining(item) === 0 : item.assignees.length > 0;
 }
 
 export interface ReceiptComputeInput {
@@ -39,7 +58,7 @@ export interface ReceiptComputeResult {
   // FriendPickerSheet's `ReceiptSummary itemsTotalCents` prop.
   enteredItemsTotalCents: number;
   receiptTotalCents: number; // items + tax + tip + round-off
-  unassignedItemIds: string[];
+  unassignedItemIds: string[]; // nobody assigned, or unit counts that don't add up
 }
 
 /**
@@ -99,11 +118,15 @@ export function computeReceiptShares(input: ReceiptComputeInput): ReceiptCompute
 
   for (const item of items) {
     enteredItemsTotalCents += item.priceCents;
-    if (!item.assignees || item.assignees.length === 0) {
+    if (!isFullyAssigned(item)) {
       unassignedItemIds.push(item.id);
       continue;
     }
-    const weights = participantIds.map((pid) => (item.assignees.includes(pid) ? 1 : 0));
+    // Apportioning the line total by units, rather than multiplying out a
+    // rounded unit price, keeps the shares summing to it exactly.
+    const weights = participantIds.map((pid) =>
+      item.units ? item.units[pid] ?? 0 : item.assignees.includes(pid) ? 1 : 0
+    );
     const shares = distribute(item.priceCents, weights);
     participantIds.forEach((pid, i) => {
       itemSubtotalCents[pid] += shares[i];

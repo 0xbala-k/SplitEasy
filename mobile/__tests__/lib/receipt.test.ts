@@ -1,5 +1,5 @@
 // mobile/__tests__/lib/receipt.test.ts
-import { computeReceiptShares, toFriendShares, ReceiptComputeInput, ReceiptItem } from '@/lib/receipt';
+import { computeReceiptShares, toFriendShares, ReceiptComputeInput, ReceiptItem, itemQuantity, unitsRemaining } from '@/lib/receipt';
 
 function item(id: string, priceCents: number, assignees: string[]): ReceiptItem {
   return { id, name: id, priceCents, assignees };
@@ -224,5 +224,55 @@ describe('toFriendShares', () => {
     expect(shares).not.toHaveProperty('A');
     expect(shares['B']).toBeCloseTo(10, 5);
     expect(shares['C']).toBeCloseTo(10, 5);
+  });
+});
+
+describe('splitting an item by count', () => {
+  const apples = (units: Record<string, number>, over: Partial<ReceiptItem> = {}): ReceiptItem => ({
+    id: 'apples', name: 'Apples', priceCents: 2000, quantity: 10, assignees: [], units, ...over,
+  });
+  const compute = (items: ReceiptItem[], over: Partial<ReceiptComputeInput> = {}) =>
+    computeReceiptShares({ ownerId: 'A', friendIds: ['B', 'C'], items, taxCents: 0, tipCents: 0, ...over });
+
+  test('10 apples as 5 / 3 / 2 charges units x unit price', () => {
+    const r = compute([apples({ A: 5, B: 3, C: 2 })]);
+    expect(r.itemSubtotalCents).toEqual({ A: 1000, B: 600, C: 400 });
+    expect(r.unassignedItemIds).toEqual([]);
+  });
+
+  test('tax follows the resulting subtotals, and tip stays per person', () => {
+    const r = compute([apples({ A: 5, B: 3, C: 2 })], { taxCents: 200, tipCents: 300 });
+    expect(r.taxShareCents).toEqual({ A: 100, B: 60, C: 40 });
+    expect(r.tipShareCents).toEqual({ A: 100, B: 100, C: 100 });
+    expect(r.totalPerParticipantCents).toEqual({ A: 1200, B: 760, C: 540 });
+  });
+
+  test('a price that does not divide by the quantity still sums exactly', () => {
+    // 3.33 and 6.67: the spare cent goes to the larger fraction.
+    const r = compute([apples({ A: 1, B: 2 }, { priceCents: 1000, quantity: 3 })]);
+    expect(r.itemSubtotalCents).toEqual({ A: 333, B: 667, C: 0 });
+    expect(sum(r.totalPerParticipantCents)).toBe(1000);
+  });
+
+  test.each([
+    ['too few', { A: 5, B: 3 }, 2],
+    ['none', {}, 10],
+    ['too many', { A: 8, B: 3 }, -1],
+  ])('%s units leaves the item unassigned', (_label, units, remaining) => {
+    expect(unitsRemaining(apples(units))).toBe(remaining);
+    const r = compute([apples(units)]);
+    expect(r.unassignedItemIds).toEqual(['apples']);
+    expect(r.enteredItemsTotalCents).toBe(2000);
+  });
+
+  test('counts take over from the equal assignees, which are the default without them', () => {
+    expect(compute([apples({ A: 10 }, { assignees: ['B', 'C'] })]).itemSubtotalCents)
+      .toEqual({ A: 2000, B: 0, C: 0 });
+    expect(compute([apples({}, { units: undefined, assignees: ['B', 'C'] })]).itemSubtotalCents)
+      .toEqual({ A: 0, B: 1000, C: 1000 });
+  });
+
+  test.each([[undefined, 1], [0, 1], [1.5, 1], [-2, 1], [4, 4]])('quantity %p counts as %p', (quantity, n) => {
+    expect(itemQuantity(apples({}, { quantity }))).toBe(n);
   });
 });
