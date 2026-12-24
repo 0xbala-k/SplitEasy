@@ -28,8 +28,9 @@ import { Colors, Radius, Shadow, Spacing, merchantColor } from '@/lib/theme';
 import { OWNER_FALLBACK_ID, ReceiptItem, computeReceiptShares, toFriendShares } from '@/lib/receipt';
 import { computeShareSplit, toShareFriendAmounts } from '@/lib/shares';
 import { scanReceipt } from '@/lib/receiptScan';
+import { formatDayLabel } from '@/lib/date';
 import { generateId } from '@/lib/id';
-import { impliedRate, isForeignReceipt, toChargedCents } from '@/lib/fx';
+import { convertCharge, formatRate, impliedRate, isForeignReceipt, toChargedCents } from '@/lib/fx';
 import { currencySymbol, formatMoney, parseAmount } from '@/lib/money';
 import { ReceiptCapture } from '@/components/ReceiptCapture';
 import { ReceiptItemRow, ReceiptParticipant } from '@/components/ReceiptItemRow';
@@ -37,7 +38,7 @@ import { ReceiptSummary } from '@/components/ReceiptSummary';
 import { CurrencyToggle } from '@/components/CurrencyToggle';
 import { RupeeTotalField } from '@/components/RupeeTotalField';
 import { FxSummary } from '@/components/FxSummary';
-import { useReceiptMatch } from '@/hooks/useReceiptMatch';
+import { useRateLookup, useReceiptMatch } from '@/hooks/useReceiptMatch';
 import { useSheetFooterInset } from '@/hooks/useSheetFooterInset';
 
 type SplitMode = 'equal' | 'custom' | 'shares' | 'receipt';
@@ -108,7 +109,8 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     const [roundOffCents, setRoundOffCents] = useState(0);
     const [printedTotalCents, setPrintedTotalCents] = useState<number | null>(null);
     const [receiptDate, setReceiptDate] = useState<string | null>(null);
-    // Rupee total typed for a split without a receipt; null until edited.
+    // Rupee total typed for a split without a receipt; null until edited, while
+    // it is the charge converted (or, when editing, the saved total).
     const [typedTotalCents, setTypedTotalCents] = useState<number | null>(null);
     // False while the custom amounts are still the equal split they were
     // seeded with, and so may follow the total as it is typed.
@@ -304,7 +306,8 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     // --- Split in rupees on a dollar charge ---
     // `foreign` is what the split is denominated in when that happens. Its
     // total comes from the receipt if items were entered, else from what was
-    // typed, else (while editing) from the split as saved. It applies in every
+    // typed, else from the split as saved (while editing) or the charge
+    // converted at the day's rate. It applies in every
     // mode, so "Equal" on a rupee receipt splits rupees.
     const saved = mode === 'edit' && editDecision?.receipt_currency ? editDecision : null;
     const savedTotalCents = Math.round((saved?.receipt_total ?? 0) * 100);
@@ -312,26 +315,40 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     const isForeign = !isCombine && isForeignReceipt(receiptCurrency, currency);
     const hasItems = items.length > 0;
     const enteredTotalCents = receipt.enteredItemsTotalCents + taxCents + tipCents + roundOffCents;
-    const manualTotalCents = typedTotalCents ?? savedTotalCents;
+    // Unchanged since it was saved, so already vetted.
+    const vetted =
+      isForeign && !hasItems && (typedTotalCents ?? savedTotalCents) === savedTotalCents ? saved : null;
+    const lookup = useRateLookup({
+      enabled: isForeign,
+      charge: members[0],
+      receiptCurrency,
+      receiptDate,
+      typed: !hasItems,
+      saved: vetted,
+    });
+    const { reference } = lookup;
+    // Not in receipt mode, where the items are about to supply the total.
+    const convertedTotalCents =
+      isForeign && !hasItems && !saved && typedTotalCents === null && splitMode !== 'receipt' && reference
+        ? convertCharge(chargedCents, reference)
+        : 0;
+    const manualTotalCents = typedTotalCents ?? (savedTotalCents || convertedTotalCents);
     const foreignTotalCents = !isForeign ? 0 : hasItems ? enteredTotalCents : manualTotalCents;
     const foreign = foreignTotalCents > 0
       ? { currency: receiptCurrency, totalCents: foreignTotalCents }
       : null;
-    // Rupees chosen but no amount yet. The dollar charge must not stand in for
+    // Rupees chosen but no amount yet (converting, or no rate to be had). The dollar charge must not stand in for
     // it: $18.42 is not ₹18.42.
     const totalMissing = isForeign && !foreign;
     const splitCurrency = isForeign ? receiptCurrency : currency;
     const amountStep = splitCurrency === 'INR' ? RUPEE_STEP : STEP;
 
-    const { match, reference } = useReceiptMatch({
-      enabled: !!foreign,
+    const match = useReceiptMatch({
       charge: members[0],
-      receiptCurrency,
       receiptTotalCents: foreignTotalCents,
-      receiptDate,
       typed: !hasItems,
-      // Unchanged since it was saved, so already vetted.
-      saved: !hasItems && foreignTotalCents === savedTotalCents ? saved : null,
+      saved: vetted,
+      lookup,
     });
     const pair = `${members[0]?.id}:${chargedCents}:${foreignTotalCents}`;
     const matchBlocked =
@@ -352,6 +369,13 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     const effectiveTotal = isForeign
       ? foreignTotalCents / 100
       : splitMode === 'receipt' && useReceiptTotal ? receipt.receiptTotalCents / 100 : totalAmount;
+
+    // The conversion lands after rupees were chosen, so untouched custom
+    // amounts have to follow it.
+    useEffect(() => {
+      if (convertedTotalCents > 0 && !customEditedRef.current) seedCustomAmounts(convertedTotalCents);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [convertedTotalCents]);
 
     // Drop assignee ids that no longer correspond to a selected friend (or the
     // owner) whenever the friend selection changes, so a deselected friend's
@@ -523,9 +547,11 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
     function changeCurrency(next: string) {
       if (next === receiptCurrency) return;
       setChosenCurrency(next);
+      // Converts afresh, rather than bringing back an earlier typed total.
+      setTypedTotalCents(null);
       const nextTotalCents = !isForeignReceipt(next, currency)
         ? chargedCents
-        : hasItems ? enteredTotalCents : manualTotalCents;
+        : hasItems ? enteredTotalCents : savedTotalCents;
       seedCustomAmounts(nextTotalCents);
     }
 
@@ -836,7 +862,9 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
           </View>
         </View>
 
-        {foreign && (
+        {/* A converted total is at the market rate by construction, and the
+            field says so; there is nothing to compare or confirm. */}
+        {foreign && convertedTotalCents === 0 && (
           <FxSummary
             impliedRate={impliedRate(chargedCents, foreign.totalCents)}
             reference={reference}
@@ -901,7 +929,19 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
           <>
             <CurrencyToggle label="Split in" currency={receiptCurrency} onChange={changeCurrency} />
             {isForeign && !hasItems && (
-              <RupeeTotalField totalCents={manualTotalCents} onChangeTotalCents={changeTypedTotal} />
+              <RupeeTotalField
+                totalCents={manualTotalCents}
+                onChangeTotalCents={changeTypedTotal}
+                note={
+                  convertedTotalCents > 0
+                    ? `Converted at ${formatRate(reference!.rate)} (${formatDayLabel(reference!.date)}). Edit if you know the exact amount.`
+                    : lookup.status === 'loading'
+                    ? 'Converting…'
+                    : lookup.status === 'done' && !reference && totalMissing
+                    ? 'No exchange rate available. Enter the rupee total.'
+                    : null
+                }
+              />
             )}
           </>
         )}

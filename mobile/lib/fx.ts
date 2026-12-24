@@ -137,6 +137,11 @@ export function toChargedCents(shareCents: number, receiptTotalCents: number, ch
   return Math.round((shareCents * chargedCents) / receiptTotalCents);
 }
 
+/** A dollar charge in the other currency, at a rate quoted as in ReferenceRate. */
+export function convertCharge(chargedCents: number, reference: ReferenceRate): number {
+  return Math.round(chargedCents / reference.rate);
+}
+
 /** "₹92.31 = $1", the way round people quote it. */
 export function formatRate(rate: number): string {
   return `₹${(1 / rate).toFixed(2)} = $1`;
