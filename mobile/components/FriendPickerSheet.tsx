@@ -352,9 +352,12 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
         let dirty = false;
         const next = prev.map((it) => {
           const kept = it.assignees.filter((a) => valid.has(a));
-          if (kept.length === it.assignees.length) return it;
+          const heldUnits = Object.entries(it.units ?? {});
+          const keptUnits = heldUnits.filter(([id]) => valid.has(id));
+          if (kept.length === it.assignees.length && keptUnits.length === heldUnits.length) return it;
           dirty = true;
-          return { ...it, assignees: kept };
+          // A removed friend's units go back to "left to assign".
+          return { ...it, assignees: kept, ...(it.units ? { units: Object.fromEntries(keptUnits) } : {}) };
         });
         return dirty ? next : prev; // identity-stable when nothing changed, so `receipt`'s memo doesn't re-run needlessly
       });
@@ -532,7 +535,7 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
       ]);
     }
 
-    // These four are deliberately functional setState updaters keyed by
+    // These are deliberately functional setState updaters keyed by
     // itemId, NOT closures over the `items` variable in scope — ReceiptItemRow
     // is memoized with a comparator that ignores callback identity, so a
     // memoized row may invoke whatever closure it last rendered with. Keying
@@ -552,6 +555,20 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
 
     function updateReceiptItemAssignees(itemId: string, assignees: string[]) {
       setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, assignees } : it)));
+    }
+
+    function toggleReceiptItemByCount(itemId: string, byCount: boolean) {
+      setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, units: byCount ? {} : undefined } : it)));
+    }
+
+    function updateReceiptItemUnits(itemId: string, participantId: string, count: number) {
+      setItems((prev) =>
+        prev.map((it) => (it.id === itemId ? { ...it, units: { ...it.units, [participantId]: count } } : it))
+      );
+    }
+
+    function updateReceiptItemQuantity(itemId: string, quantity: number) {
+      setItems((prev) => prev.map((it) => (it.id === itemId ? { ...it, quantity } : it)));
     }
 
     async function runReceiptScan(source: 'camera' | 'library') {
@@ -1155,6 +1172,9 @@ export const FriendPickerSheet = forwardRef<BottomSheetModal, Props>(
                 onChangePriceCents={updateReceiptItemPriceCents}
                 onDelete={deleteReceiptItem}
                 onChangeAssignees={updateReceiptItemAssignees}
+                onToggleByCount={toggleReceiptItemByCount}
+                onChangeUnits={updateReceiptItemUnits}
+                onChangeQuantity={updateReceiptItemQuantity}
               />
             );
           }}

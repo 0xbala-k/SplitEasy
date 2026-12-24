@@ -1230,3 +1230,107 @@ describe('rupee receipts', () => {
     })));
   });
 });
+
+// --- Splitting an item by count ---------------------------------------------
+describe('splitting a receipt item by count', () => {
+  const apples = {
+    merchant: 'Market', items: [{ name: 'Apples', quantity: 10, price_cents: 2000 }],
+    subtotal_cents: 2000, tax_cents: 200, tip_cents: 0, total_cents: 2200,
+  };
+  const ctaDisabled = () =>
+    screen.getByLabelText('Add split to Splitwise').props.accessibilityState.disabled;
+  const setUnits = (who: string, n: number) =>
+    fireEvent.changeText(screen.getByLabelText(`units for ${who}`), String(n));
+
+  beforeEach(() => {
+    (useFriendStore as jest.Mock).mockReturnValue({
+      friends: [
+        { id: '2', display_name: 'Sam', avatar_url: null },
+        { id: '3', display_name: 'Zoe', avatar_url: null },
+      ],
+      isLoading: false,
+    });
+    mockScanReceipt.mockResolvedValue({ status: 'ok', receipt: apples });
+    (fetchReferenceRate as jest.Mock).mockResolvedValue({ rate: 0.01, date: '2026-06-10' });
+    (db.getNewTransactions as jest.Mock).mockResolvedValue([]);
+  });
+
+  async function openByCount(amount = 22) {
+    render(<FriendPickerSheet transaction={{ ...tx, id: 'txU', amount, status: 'new' }} openToken={1} onSuccess={jest.fn()} />);
+    fireEvent.press(screen.getByLabelText('Sam'));
+    fireEvent.press(screen.getByLabelText('Zoe'));
+    fireEvent.press(screen.getByText('Receipt'));
+    fireEvent.press(screen.getByLabelText('Choose photo'));
+    fireEvent.press(await screen.findByLabelText('Split Apples by count'));
+  }
+
+  test('5 / 3 / 2 is blocked until it adds up, then queued with tax by subtotal', async () => {
+    await openByCount();
+    expect(screen.getByText('10 of 10 left to assign')).toBeTruthy();
+    setUnits('You', 5);
+    setUnits('Sam', 3);
+    expect(screen.getByText('2 of 10 left to assign')).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+
+    setUnits('Zoe', 1);
+    fireEvent.press(screen.getByLabelText('Increase units for Zoe'));
+    expect(screen.getByText('All 10 assigned')).toBeTruthy();
+    expect(ctaDisabled()).toBe(false);
+
+    fireEvent.press(screen.getByLabelText('Add split to Splitwise'));
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({
+      amount: 22, currency: 'USD', friendShares: { '2': 6.6, '3': 4.4 },
+    });
+    expect(mockCreateExpense).not.toHaveBeenCalled();
+  });
+
+  test('works on a rupee receipt and pushes INR', async () => {
+    mockScanReceipt.mockResolvedValue({ status: 'ok', receipt: { ...apples, currency: 'INR' } });
+    await openByCount(0.22);
+    setUnits('You', 5);
+    setUnits('Sam', 3);
+    setUnits('Zoe', 2);
+    expect(screen.getByText('Quantity · ₹2.00 each')).toBeTruthy();
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    fireEvent.press(screen.getByLabelText('Add split to Splitwise'));
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({
+      amount: 22, currency: 'INR', friendShares: { '2': 6.6, '3': 4.4 },
+    });
+  });
+
+  test('assigning too many is blocked, as is lowering the quantity below the counts', async () => {
+    await openByCount();
+    setUnits('You', 12);
+    expect(screen.getByText('2 more than 10 assigned')).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+    setUnits('You', 10);
+    expect(ctaDisabled()).toBe(false);
+    fireEvent.press(screen.getByLabelText('Decrease quantity'));
+    expect(screen.getByText('1 more than 9 assigned')).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+  });
+
+  test('removing a friend returns their units', async () => {
+    await openByCount();
+    setUnits('You', 5);
+    setUnits('Zoe', 5);
+    fireEvent.press(screen.getByText('Equal'));
+    fireEvent.press(screen.getByLabelText('Zoe'));
+    fireEvent.press(screen.getByText('Receipt'));
+    expect(await screen.findByText('5 of 10 left to assign')).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+  });
+
+  test('switching back to equal restores the chips', async () => {
+    await openByCount();
+    fireEvent.press(screen.getByLabelText('Split Apples equally'));
+    fireEvent.press(screen.getByLabelText('Assign to everyone'));
+    expect(screen.getByText('3 sharing · $6.67 ea')).toBeTruthy();
+    fireEvent.press(screen.getByLabelText('Split Apples by count'));
+    fireEvent.press(screen.getByLabelText('Split Apples equally'));
+    expect(screen.getByText('3 sharing · $6.67 ea')).toBeTruthy();
+    expect(ctaDisabled()).toBe(false);
+  });
+});

@@ -1,6 +1,7 @@
 // mobile/components/ReceiptItemRow.tsx
 //
-// One editable receipt line: name, price, delete, and assignee chips. Purely
+// One editable receipt line: name, price, delete, and who had it — either
+// chips for an equal split or a unit count per person. Purely
 // presentational (see Task 5 brief) — no store access; every edit is reported
 // to the caller via callbacks, which applies it to `items` state in
 // FriendPickerSheet (Task 6). Name/price fields follow the same
@@ -9,7 +10,7 @@ import { memo, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { BottomSheetTextInput } from '@gorhom/bottom-sheet';
 import { Ionicons } from '@expo/vector-icons';
-import { ReceiptItem } from '@/lib/receipt';
+import { ReceiptItem, distribute, itemQuantity, unitsRemaining } from '@/lib/receipt';
 import { currencySymbol, formatMoney, parseAmount } from '@/lib/money';
 import { Colors, Radius, Spacing } from '@/lib/theme';
 
@@ -28,6 +29,60 @@ interface Props {
   onChangePriceCents: (itemId: string, priceCents: number) => void;
   onDelete: (itemId: string) => void;
   onChangeAssignees: (itemId: string, assignees: string[]) => void;
+  onToggleByCount: (itemId: string, byCount: boolean) => void;
+  onChangeUnits: (itemId: string, participantId: string, count: number) => void;
+  onChangeQuantity: (itemId: string, quantity: number) => void;
+}
+
+const MAX_UNITS = 999;
+
+// A small whole-number stepper. Commits on every keystroke (unlike the money
+// fields) so the "left to assign" count is live while typing.
+function CountStepper({
+  value, min, canIncrease = true, label, onChange,
+}: {
+  value: number;
+  min: number;
+  canIncrease?: boolean;
+  label: string;
+  onChange: (value: number) => void;
+}) {
+  const canDecrease = value > min;
+  return (
+    <View style={styles.stepper}>
+      <Pressable
+        style={({ pressed }) => [styles.stepBtn, pressed && styles.deleteBtnPressed]}
+        onPress={() => onChange(value - 1)}
+        disabled={!canDecrease}
+        hitSlop={4}
+        accessibilityRole="button"
+        accessibilityLabel={`Decrease ${label}`}
+      >
+        <Ionicons name="remove" size={16} color={canDecrease ? Colors.textPrimary : Colors.textTertiary} />
+      </Pressable>
+      <BottomSheetTextInput
+        style={styles.countInput}
+        value={String(value)}
+        onChangeText={(t) => {
+          const typed = parseInt(t.replace(/\D/g, ''), 10);
+          onChange(Math.min(MAX_UNITS, Math.max(min, Number.isNaN(typed) ? min : typed)));
+        }}
+        keyboardType="number-pad"
+        selectTextOnFocus
+        accessibilityLabel={label}
+      />
+      <Pressable
+        style={({ pressed }) => [styles.stepBtn, pressed && styles.deleteBtnPressed]}
+        onPress={() => onChange(value + 1)}
+        disabled={!canIncrease}
+        hitSlop={4}
+        accessibilityRole="button"
+        accessibilityLabel={`Increase ${label}`}
+      >
+        <Ionicons name="add" size={16} color={canIncrease ? Colors.textPrimary : Colors.textTertiary} />
+      </Pressable>
+    </View>
+  );
 }
 
 function ReceiptItemRowImpl({
@@ -38,6 +93,9 @@ function ReceiptItemRowImpl({
   onChangePriceCents,
   onDelete,
   onChangeAssignees,
+  onToggleByCount,
+  onChangeUnits,
+  onChangeQuantity,
 }: Props) {
   const [nameFocused, setNameFocused] = useState(false);
   const [nameText, setNameText] = useState(item.name);
@@ -79,7 +137,16 @@ function ReceiptItemRowImpl({
 
   const allIds = participants.map((p) => p.id);
   const isAllAssigned = allIds.length > 0 && allIds.every((id) => item.assignees.includes(id));
-  const unassigned = item.assignees.length === 0;
+  const byCount = item.units !== undefined;
+  const quantity = itemQuantity(item);
+  const remaining = unitsRemaining(item);
+  const unassigned = byCount ? remaining !== 0 : item.assignees.length === 0;
+  const unitCounts = participants.map((p) => item.units?.[p.id] ?? 0);
+  // Exact shares once the counts add up; until then, what the units so far
+  // come to at the unit price.
+  const unitAmounts = remaining === 0
+    ? distribute(item.priceCents, unitCounts)
+    : unitCounts.map((c) => Math.round((item.priceCents * c) / quantity));
 
   function toggleAll() {
     onChangeAssignees(item.id, isAllAssigned ? [] : allIds);
@@ -130,39 +197,95 @@ function ReceiptItemRowImpl({
         </Pressable>
       </View>
 
-      <View style={styles.chipsRow}>
-        <Pressable
-          style={[styles.chip, isAllAssigned && styles.chipActive]}
-          onPress={toggleAll}
-          accessibilityRole="button"
-          accessibilityState={{ selected: isAllAssigned }}
-          accessibilityLabel="Assign to everyone"
-        >
-          <Text style={[styles.chipText, isAllAssigned && styles.chipTextActive]}>All</Text>
-        </Pressable>
-        {participants.map((p) => {
-          const active = item.assignees.includes(p.id);
-          return (
+      {byCount ? (
+        <View>
+          <View style={styles.countRow}>
+            <Text style={styles.countName}>
+              Quantity · {formatMoney(Math.round(item.priceCents / quantity), currency)} each
+            </Text>
+            <CountStepper
+              value={quantity}
+              min={1}
+              canIncrease={quantity < MAX_UNITS}
+              label="quantity"
+              onChange={(q) => onChangeQuantity(item.id, q)}
+            />
+          </View>
+          {participants.map((p, i) => (
+            <View key={p.id} style={styles.countRow}>
+              <Text style={styles.countName} numberOfLines={1}>{p.label}</Text>
+              <Text style={styles.countAmount}>{formatMoney(unitAmounts[i], currency)}</Text>
+              <CountStepper
+                value={unitCounts[i]}
+                min={0}
+                canIncrease={remaining > 0}
+                label={`units for ${p.label}`}
+                onChange={(c) => onChangeUnits(item.id, p.id, c)}
+              />
+            </View>
+          ))}
+          <View style={styles.countRow}>
+            <Text style={[styles.countStatus, unassigned && styles.hintError]}>
+              {remaining === 0
+                ? `All ${quantity} assigned`
+                : remaining > 0
+                ? `${remaining} of ${quantity} left to assign`
+                : `${-remaining} more than ${quantity} assigned`}
+            </Text>
             <Pressable
-              key={p.id}
-              style={[styles.chip, active && styles.chipActive]}
-              onPress={() => toggleParticipant(p.id)}
+              onPress={() => onToggleByCount(item.id, false)}
+              hitSlop={8}
               accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              accessibilityLabel={p.label}
+              accessibilityLabel={`Split ${item.name || 'item'} equally`}
             >
-              <Text style={[styles.chipText, active && styles.chipTextActive]} numberOfLines={1}>
-                {p.label}
-              </Text>
+              <Text style={styles.modeLink}>Split equally</Text>
             </Pressable>
-          );
-        })}
-        <Text style={[styles.hint, unassigned && styles.hintError]}>
-          {unassigned
-            ? 'Assign someone'
-            : `${item.assignees.length} sharing · ${formatMoney(shareEach, currency)} ea`}
-        </Text>
-      </View>
+          </View>
+        </View>
+      ) : (
+        <View style={styles.chipsRow}>
+          <Pressable
+            style={[styles.chip, isAllAssigned && styles.chipActive]}
+            onPress={toggleAll}
+            accessibilityRole="button"
+            accessibilityState={{ selected: isAllAssigned }}
+            accessibilityLabel="Assign to everyone"
+          >
+            <Text style={[styles.chipText, isAllAssigned && styles.chipTextActive]}>All</Text>
+          </Pressable>
+          {participants.map((p) => {
+            const active = item.assignees.includes(p.id);
+            return (
+              <Pressable
+                key={p.id}
+                style={[styles.chip, active && styles.chipActive]}
+                onPress={() => toggleParticipant(p.id)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={p.label}
+              >
+                <Text style={[styles.chipText, active && styles.chipTextActive]} numberOfLines={1}>
+                  {p.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+          <Text style={[styles.hint, unassigned && styles.hintError]}>
+            {unassigned
+              ? 'Assign someone'
+              : `${item.assignees.length} sharing · ${formatMoney(shareEach, currency)} ea`}
+          </Text>
+          <Pressable
+            style={styles.byCountBtn}
+            onPress={() => onToggleByCount(item.id, true)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={`Split ${item.name || 'item'} by count`}
+          >
+            <Text style={styles.modeLink}>{quantity > 1 ? `×${quantity} · By count` : 'By count'}</Text>
+          </Pressable>
+        </View>
+      )}
     </View>
   );
 }
@@ -263,6 +386,39 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: Colors.textTertiary,
     marginBottom: Spacing.xs,
+  },
+  byCountBtn: { marginLeft: 'auto', paddingLeft: Spacing.sm, marginBottom: Spacing.xs },
+  modeLink: { fontSize: 12, fontWeight: '600', color: Colors.primary },
+
+  countRow: { flexDirection: 'row', alignItems: 'center', minHeight: 36 },
+  // minWidth 0 lets a long name truncate on web rather than push the stepper off.
+  countName: { flex: 1, minWidth: 0, fontSize: 13, color: Colors.textSecondary, marginRight: Spacing.sm },
+  countAmount: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: Colors.textPrimary,
+    fontVariant: ['tabular-nums'],
+    marginRight: Spacing.sm,
+  },
+  countStatus: { flex: 1, minWidth: 0, fontSize: 12, color: Colors.success, fontWeight: '600' },
+  stepper: { flexDirection: 'row', alignItems: 'center' },
+  stepBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: Radius.sm,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    backgroundColor: Colors.surface,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  countInput: {
+    width: 40,
+    fontSize: 15,
+    fontWeight: '700',
+    color: Colors.textPrimary,
+    textAlign: 'center',
+    paddingVertical: 4,
   },
   hintError: { color: Colors.error, fontWeight: '600' },
 });
