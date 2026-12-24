@@ -20,6 +20,12 @@ interface Options {
   receiptTotalCents: number;
   /** As printed; null when unread or entered by hand. */
   receiptDate: string | null;
+  /**
+   * The rupee total was typed in rather than read off a receipt. There is then
+   * no receipt to have mixed up with another charge, only an amount to get
+   * wrong, so other charges are not considered.
+   */
+  typed: boolean;
   /** The split being edited, while its original receipt still applies. */
   saved: SplitDecision | null;
 }
@@ -32,7 +38,7 @@ interface Options {
  * confirmed by hand.
  */
 export function useReceiptMatch({
-  enabled, charge, receiptCurrency, receiptTotalCents, receiptDate, saved,
+  enabled, charge, receiptCurrency, receiptTotalCents, receiptDate, typed, saved,
 }: Options): { match: ReceiptMatch; reference: ReferenceRate | null } {
   // Keyed so a result that lands after the receipt changed is ignored.
   const [loaded, setLoaded] = useState<{
@@ -45,7 +51,7 @@ export function useReceiptMatch({
   const chargeId = charge?.id;
   const chargeCurrency = charge?.currency ?? 'USD';
   const vacationId = charge?.vacation_id ?? null;
-  const key = `${chargeId}:${date}:${receiptCurrency}`;
+  const key = `${chargeId}:${date}:${receiptCurrency}:${typed}`;
   const needsLookup = enabled && !saved && !!date;
 
   useEffect(() => {
@@ -56,15 +62,15 @@ export function useReceiptMatch({
         fetchReferenceRate(date, receiptCurrency, chargeCurrency).catch(() => null),
         // Other charges only help spot a mix-up, so failing to list them is
         // not worth blocking the split over.
-        getNewTransactions().catch(() => []),
-        vacationId ? getVacationPendingTransactions(vacationId).catch(() => []) : [],
+        typed ? [] : getNewTransactions().catch(() => []),
+        !typed && vacationId ? getVacationPendingTransactions(vacationId).catch(() => []) : [],
       ]);
       if (ignored) return;
       const others = [...unsplit, ...trip].filter((t) => t.id !== chargeId);
       setLoaded({ key, reference, others });
     })();
     return () => { ignored = true; };
-  }, [needsLookup, key, date, receiptCurrency, chargeCurrency, vacationId, chargeId]);
+  }, [needsLookup, key, date, receiptCurrency, chargeCurrency, vacationId, chargeId, typed]);
 
   const savedReference = useMemo<ReferenceRate | null>(
     () =>
@@ -86,7 +92,7 @@ export function useReceiptMatch({
     if (!reference) {
       return {
         status: 'confirm',
-        message: "Couldn't get an exchange rate to check this receipt against the charge.",
+        message: `Couldn't get an exchange rate to check ${typed ? 'this amount' : 'this receipt'} against the charge.`,
       };
     }
 
@@ -105,7 +111,7 @@ export function useReceiptMatch({
       const better = result.status === 'matched' ? ` ${describe(result.id)} is a closer match.` : '';
       return {
         status: 'confirm',
-        message: `The charge is ${pct}% ${deviation > 0 ? 'more' : 'less'} than this receipt converts to, so they may not match.${better}`,
+        message: `The charge is ${pct}% ${deviation > 0 ? 'more' : 'less'} than ${typed ? 'this amount converts to. Check the total' : 'this receipt converts to, so they may not match'}.${better}`,
       };
     }
     if (result.status === 'ambiguous') {
@@ -116,7 +122,7 @@ export function useReceiptMatch({
       status: 'confirm',
       message: `The receipt is dated ${formatDayLabel(date)}, but the charge is from ${formatDayLabel(charge.date)}.`,
     };
-  }, [enabled, charge, date, saved, current, reference, receiptTotalCents, chargeCurrency]);
+  }, [enabled, charge, date, saved, current, reference, receiptTotalCents, chargeCurrency, typed]);
 
   return { match, reference };
 }

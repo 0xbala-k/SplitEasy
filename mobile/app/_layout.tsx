@@ -1,4 +1,5 @@
 // mobile/app/_layout.tsx
+import '@/lib/textInputState';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { BottomSheetModalProvider } from '@gorhom/bottom-sheet';
 import { Slot, SplashScreen } from 'expo-router';

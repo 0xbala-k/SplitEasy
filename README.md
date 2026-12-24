@@ -25,9 +25,9 @@ The mobile app never holds Plaid or Splitwise secrets. All third-party API calls
 
 All routes require `Authorization: Bearer <WORKER_API_KEY>`.
 
-### Rupee receipts on a dollar card
+### Rupee splits on a dollar card
 
-A receipt in INR against a USD charge is split in rupees and pushed to Splitwise as INR; the USD charge stays on the transaction. The app checks that the two belong together using the ECB rate for the receipt date from [Frankfurter](https://frankfurter.dev) (no key; only the date and currency pair are sent). See `mobile/lib/fx.ts`.
+A receipt in INR against a USD charge is split in rupees and pushed to Splitwise as INR; the USD charge stays on the transaction. Without a receipt, choose **Split in ₹ INR** and type the rupee total; it takes the same path. The app checks that the rupees and the charge agree using the ECB rate for the receipt date from [Frankfurter](https://frankfurter.dev) (no key; only the date and currency pair are sent). See `mobile/lib/fx.ts`.
 
 ### Rate limiting
 

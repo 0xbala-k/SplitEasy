@@ -1183,7 +1183,7 @@ describe('rupee receipts', () => {
 
   test('a misread currency can be corrected, which returns to the dollar flow', async () => {
     await scan();
-    fireEvent.press(screen.getByLabelText('Receipt is in USD'));
+    fireEvent.press(screen.getByLabelText('Receipt in USD'));
     expect(screen.queryByText(/charged to your card/)).toBeNull();
     expect(screen.getByText('$18.42')).toBeTruthy();
   });
@@ -1332,5 +1332,186 @@ describe('splitting a receipt item by count', () => {
     fireEvent.press(screen.getByLabelText('Split Apples equally'));
     expect(screen.getByText('3 sharing · $6.67 ea')).toBeTruthy();
     expect(ctaDisabled()).toBe(false);
+  });
+});
+
+// --- Splitting in rupees without a receipt ----------------------------------
+describe('rupee splits without a receipt', () => {
+  const mockRate = fetchReferenceRate as jest.Mock;
+  // ₹2,000 at 0.01 is exactly $20.
+  const charge: Transaction = { ...tx, id: 'txM', status: 'new' };
+  const CONFIRM = 'This rupee amount is right';
+  const cta = () => screen.getByLabelText('Add split to Splitwise');
+  const ctaDisabled = () => cta().props.accessibilityState.disabled;
+  const typeTotal = (t: string) => fireEvent.changeText(screen.getByLabelText('Total in rupees'), t);
+
+  beforeEach(() => {
+    mockRate.mockResolvedValue({ rate: 0.01, date: '2026-06-10' });
+    (db.getNewTransactions as jest.Mock).mockResolvedValue([]);
+  });
+
+  function open(onSuccess = jest.fn()) {
+    render(<FriendPickerSheet transaction={charge} openToken={1} onSuccess={onSuccess} />);
+    fireEvent.press(screen.getByLabelText('Sam'));
+    fireEvent.press(screen.getByLabelText('Split in INR'));
+    return onSuccess;
+  }
+
+  test('an equal split goes out in rupees and records the dollar charge', async () => {
+    const onSuccess = open();
+    typeTotal('2,000');
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    expect(screen.getByText('₹2,000.00')).toBeTruthy();
+    expect(screen.getByText('$20.00 charged to your card')).toBeTruthy();
+    expect(screen.getByText('₹1,000.00 each · $10.00 · 2 people')).toBeTruthy();
+    fireEvent.press(cta());
+
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({ amount: 2000, currency: 'INR', friendIds: ['2'] });
+    expect(mockCommitCombined.mock.calls[0][0]).toEqual([expect.objectContaining({
+      amount_each: 10, receipt_currency: 'INR', receipt_total: 2000, receipt_share: 1000,
+      charged_amount: 20, fx_rate: 0.01, reference_fx_rate: 0.01, reference_fx_date: '2026-06-10',
+    })]);
+    expect(onSuccess).toHaveBeenCalledWith(10, '₹1,000.00');
+    expect(mockCreateExpense).not.toHaveBeenCalled();
+  });
+
+  test('cannot be submitted until a rupee total is entered', async () => {
+    open();
+    expect(ctaDisabled()).toBe(true);
+    expect(screen.queryByText(/each ·/)).toBeNull();
+    typeTotal('abc');
+    expect(ctaDisabled()).toBe(true);
+    typeTotal('2000');
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    typeTotal('');
+    expect(ctaDisabled()).toBe(true);
+  });
+
+  test('custom amounts are in rupees, seeded from the total as it is typed', async () => {
+    open();
+    fireEvent.press(screen.getByText('Custom'));
+    typeTotal('2');
+    typeTotal('2000');
+    const sams = screen.getByLabelText("Sam's share amount");
+    expect(sams.props.value).toBe('1000.00');
+    fireEvent(sams, 'focus');
+    fireEvent.changeText(sams, '1,250.50');
+    fireEvent(sams, 'blur');
+    expect(screen.getByText('₹749.50 · $7.49')).toBeTruthy();
+
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    fireEvent.press(cta());
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({
+      amount: 2000, currency: 'INR', friendShares: { '2': 1250.5 },
+    });
+  });
+
+  test('shares divide the rupee total', async () => {
+    open();
+    typeTotal('2000');
+    fireEvent.press(screen.getByText('Shares'));
+    fireEvent.press(screen.getByLabelText("Increase Sam's share count"));
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    fireEvent.press(cta());
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({
+      amount: 2000, currency: 'INR', friendShares: { '2': 1333.33 },
+    });
+  });
+
+  test('a total far from the charge has to be confirmed', async () => {
+    open();
+    typeTotal('200');
+    expect(await screen.findByText(/900% more than this amount converts to\. Check the total\./)).toBeTruthy();
+    expect(ctaDisabled()).toBe(true);
+    fireEvent.press(screen.getByLabelText(CONFIRM));
+    expect(ctaDisabled()).toBe(false);
+    typeTotal('201');
+    expect(ctaDisabled()).toBe(true);
+  });
+
+  test('other similar charges do not matter without a receipt', async () => {
+    (db.getNewTransactions as jest.Mock).mockResolvedValue([{ ...charge, id: 'twin' }]);
+    open();
+    typeTotal('2000');
+    await waitFor(() => expect(ctaDisabled()).toBe(false));
+    expect(screen.queryByLabelText(CONFIRM)).toBeNull();
+  });
+
+  test('switching back to dollars restores the ordinary split', async () => {
+    open();
+    typeTotal('2000');
+    fireEvent.press(screen.getByText('Custom'));
+    fireEvent.press(screen.getByLabelText('Split in USD'));
+    expect(screen.getByLabelText("Sam's share amount").props.value).toBe('10.00');
+    expect(screen.queryByLabelText('Total in rupees')).toBeNull();
+    fireEvent.press(cta());
+    await waitFor(() => expect(mockEnqueueOp).toHaveBeenCalledTimes(1));
+    expect(lastEnqueuedPayload()).toMatchObject({ amount: 20, currency: 'USD', friendShares: { '2': 10 } });
+    expect(mockCommitCombined.mock.calls[0][0][0]).not.toHaveProperty('receipt_currency');
+  });
+
+  test('is not offered for combined or non-dollar charges', () => {
+    const { rerender } = render(
+      <FriendPickerSheet transaction={null} combineTransactions={[charge, { ...charge, id: 'b' }]} openToken={1} onSuccess={jest.fn()} />
+    );
+    fireEvent.press(screen.getByLabelText('Sam'));
+    expect(screen.queryByLabelText('Split in INR')).toBeNull();
+    rerender(<FriendPickerSheet transaction={{ ...charge, currency: 'EUR' }} openToken={1} onSuccess={jest.fn()} />);
+    expect(screen.queryByLabelText('Split in INR')).toBeNull();
+  });
+
+  describe('editing', () => {
+    const rupeeDecision: SplitDecision = {
+      ...decision, receipt_currency: 'INR', receipt_total: 2000, receipt_share: 1000, charged_amount: 20,
+      fx_rate: 0.01, reference_fx_rate: 0.01, reference_fx_date: '2026-06-10',
+    };
+    const edit = async (d: SplitDecision, shares: Record<string, number>) => {
+      mockGetExpense.mockResolvedValue({ shares, groupId: null });
+      mockUpdateExpense.mockResolvedValue({ amount_each: 0 });
+      render(<FriendPickerSheet transaction={tx} mode="edit" editDecision={d} openToken={1} onSuccess={jest.fn()} />);
+      await waitFor(() => expect(mockGetExpense).toHaveBeenCalled());
+    };
+
+    test('the rupee total can be corrected, and is checked again', async () => {
+      await edit(rupeeDecision, { '1': 1000, '2': 1000 });
+      expect(screen.getByLabelText('Total in rupees').props.value).toBe('2,000.00');
+      typeTotal('2100');
+      await waitFor(() => expect(ctaDisabled()).toBe(false));
+      expect(mockRate).toHaveBeenCalled();
+      fireEvent.press(cta());
+      await waitFor(() => expect(mockUpdateExpense).toHaveBeenCalledWith('exp1', expect.objectContaining({
+        amount: 2100, currency: 'INR',
+      })));
+      await waitFor(() => expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({
+        receipt_total: 2100, receipt_share: 1050, amount_each: 10,
+      })));
+    });
+
+    test('a rupee split can be turned back into dollars, clearing its rupee fields', async () => {
+      await edit(rupeeDecision, { '1': 1500, '2': 500 });
+      fireEvent.press(screen.getByText('Custom'));
+      fireEvent.press(screen.getByLabelText('Split in USD'));
+      fireEvent.press(cta());
+      await waitFor(() => expect(mockUpdateExpense).toHaveBeenCalledWith('exp1', expect.objectContaining({
+        amount: 20, currency: 'USD', friendShares: { '2': 10 },
+      })));
+      await waitFor(() => expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({
+        receipt_currency: null, receipt_total: null, charged_amount: null,
+      })));
+    });
+
+    test('a dollar split can be turned into rupees', async () => {
+      await edit(decision, { '1': 10, '2': 10 });
+      fireEvent.press(screen.getByLabelText('Split in INR'));
+      typeTotal('2000');
+      await waitFor(() => expect(ctaDisabled()).toBe(false));
+      fireEvent.press(cta());
+      await waitFor(() => expect(mockUpdateExpense).toHaveBeenCalledWith('exp1', expect.objectContaining({
+        amount: 2000, currency: 'INR',
+      })));
+    });
   });
 });
